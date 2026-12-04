@@ -41,6 +41,7 @@ function mappedPageForApi(req) {
   if (path.startsWith("/customers")) return "/dms/customers";
   if (path.startsWith("/leads")) return "/dms/leads";
   if (path.startsWith("/targets")) return "/dms/targets";
+  if (path.startsWith('/promotions')) return '/dms/promotional-activities';
   if (path.startsWith("/employees")) return "/hr/employees";
   if (path.startsWith("/recruitment")) return "/hr/recruitment";
   if (path.startsWith("/company")) return "/dms/company-settings";

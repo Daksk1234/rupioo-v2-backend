@@ -1,7 +1,28 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { bankStatementOpening, bankStatementNext, bankStatementSide, bankTransferMovement } from '../src/services/bankStatementBalanceRules.js';
+import { bankAccountOpening, bankStatementOpening, bankStatementNext, bankStatementSide, bankTransferMovement } from '../src/services/bankStatementBalanceRules.js';
 import { buildBookMonthSummary } from '../src/services/bookMonthSummary.js';
+
+test('company-bank DR opening is positive: 314213.35 - 137600 = 176613.35',()=>{
+  for(const source of ['MANUAL','LEGACY']){
+    const opening=bankAccountOpening({amount:314213.35,type:'DR',source});
+    assert.equal(opening,314213.35);
+    assert.equal(bankStatementNext(opening,137600,0),176613.35);
+    assert.equal(bankStatementNext(176613.35,0,25000),201613.35);
+  }
+});
+
+test('company-bank CR overdraft stays negative; debits increase debt and receipts reduce it',()=>{
+  const opening=bankAccountOpening({amount:5000,type:'CR'});
+  assert.equal(opening,-5000);
+  assert.equal(bankStatementNext(opening,1000,0),-6000);
+  assert.equal(bankStatementNext(-6000,0,2000),-4000);
+});
+
+test('legacy statement-sourced openings retain their bank-side CR/DR labels',()=>{
+  assert.equal(bankAccountOpening({amount:5000,type:'CR',source:'STATEMENT'}),5000);
+  assert.equal(bankAccountOpening({amount:5000,type:'DR',source:'STATEMENT'}),-5000);
+});
 
 test('credit FY opening stays positive and debit reduces it',()=>{
   const opening=bankStatementOpening({amount:99923.59,type:'CR'});

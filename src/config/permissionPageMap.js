@@ -8,6 +8,7 @@ const p = (...screenKeys) => screenKeys.filter(Boolean);
 export const PAGE_PERMISSION_MAP = {
   // DMS
   "/dms/dashboard": p("dms.dashboard.dashboard"),
+  "/dms/promotional-activities": p('dms.sales.promotional_activity'),
   "/dms/targets": p(
     "dms.sales.target_creation",
     "dms.sales.customer_target_creation",

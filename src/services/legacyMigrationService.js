@@ -360,7 +360,7 @@ async function importCustomers(rows,ctx){
     const complete=missing.length===0;
     let global=null;
     if(gstin) global=await GlobalCustomer.findOne({"gstins.value":gstin});
-    if(!global && mobile) global=await GlobalCustomer.findOne({"mobiles.value":mobile});
+    if(!global && !gstin && mobile) global=await GlobalCustomer.findOne({"mobiles.value":mobile});
     if(!global) global=new GlobalCustomer({hiddenId:`LEGACY-${ctx.tenantKey}-${legacyId||crypto.randomUUID()}`,legalName:name});
     global.legalName=name;global.tradeName=clean(first(r,["tradeName","CompanyName","companyName"],name));global.pan=pan||global.pan;global.registeredAddress=address||global.registeredAddress;
     if(gstin&&!global.gstins?.some(x=>x.value===gstin)) global.gstins=[...(global.gstins||[]),{value:gstin,status:"UNVERIFIED"}];
@@ -388,6 +388,7 @@ async function importCustomers(rows,ctx){
     const assignedTransportName=transportId||clean(first(r,["transporterName","transportName"]))||clean(embeddedTransport?.companyName||embeddedTransport?.name||"");
 
     link.displayIdentifier=identifier;
+    link.gstin=gstin;
     link.customerCode=oldCode||identifier;
     link.localName=name;
     link.firstName=clean(first(r,["firstName"]));link.lastName=clean(first(r,["lastName"]));link.ownerName=clean(first(r,["ownerName","contactPerson"]));link.ownerMobile=clean(first(r,["ownerMobile","mobileNumber","contactNumber"]));link.ownerPan=upper(first(r,["panNo","comPanNo","pan"]));

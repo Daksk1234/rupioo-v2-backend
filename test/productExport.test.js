@@ -77,6 +77,7 @@ test("the list filter always uses the authenticated company and retains list fil
   const filter=productListFilter("company-a",{tenantKey:"company-b",q:" widget ",status:"INACTIVE",category:"Parts",page:10,limit:10});
   assert.equal(filter.tenantKey,"company-a");assert.equal(filter.status,"INACTIVE");assert.equal(filter.category,"Parts");
   assert.ok(filter.$or.find(condition=>condition.name)?.name.test("WIDGET"));
+  assert.ok(filter.$or.find(condition=>condition.subCategory)?.subCategory.test('Widget boxes'));
   assert.equal(filter.limit,undefined);assert.equal(filter.page,undefined);
 });
 

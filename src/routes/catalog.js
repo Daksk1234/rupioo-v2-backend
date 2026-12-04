@@ -1,6 +1,16 @@
+import {calculateProtectedPrice,protectedGradeBasic,minimumBasicSalePrice,regularPriceReserves,PROTECTED_PRICING_STYLE,PRICING_CALCULATION_METHOD,reserveCoverageGaps,highestActiveGrade} from "../services/protectedPriceSetup.js";
+import priceListBulkRoutes from './priceListBulk.js';
+import {productPricingRevision} from '../services/priceListBulkService.js';
+import {priceListMargin,priceListMarginTone} from '../services/priceListPresentation.js';
+import {datedProductRates} from "../services/hsnRateHistory.js";
+import {commonPricingContext,commonProductPrice,applySavedCommonPrices} from "../services/commonPricingDiscounts.js";
+import {normalizeAdjustmentMaster} from "../services/invoiceAdjustmentMasters.js";
+import {makeId} from "../utils/ids.js";
+import {validateDiscountSlabs} from "../services/variableDiscountService.js";
+import {assertPromotionEditable} from '../services/promotionalActivityService.js';
 import express from "express";
 import multer from "multer";
-import { CompanyUnit, ProductCategory, CustomerGrade, CustomerLink, PriceList, PriceListItem, PriceDiscountRule, Product, Unit } from "../models/index.js";
+import { CompanyProfile,CompanyUnit, ProductCategory, CustomerGrade, CustomerLink, PriceList, PriceListItem, PriceDiscountRule, Product, Unit, InvoiceAdjustmentMaster } from "../models/index.js";
 import { requireAuth } from "../middleware/auth.js";
 import { ok, fail, pageMeta } from "../utils/http.js";
 import { readRows, resolveColumns, valueFor, cleanText } from "../utils/bulkSpreadsheet.js";
@@ -11,7 +21,6 @@ import {
   costBaseOf,
   getMaxActiveGradeDiscount,
   gradeBasicFromMrp,
-  gradeSaleIncludingGstFromMrp,
   historicalAverageRates,
   mrpBasicExcludingGst,
   priceFromOldDmsLogic,
@@ -21,7 +30,6 @@ import {
   round2,
 } from "../services/oldDmsPricingService.js";
 
-import { calculateDynamicPrice } from "../services/dynamicPriceEngine.js";
 const router = express.Router();
 router.use(requireAuth);
 router.use((req,res,next)=>{if(req.auth?.role==="MASTER"||(req.auth?.apps||[]).includes("dms"))return next();return fail(res,"DMS access required",403);});
@@ -56,7 +64,7 @@ const repriceIfGradeChanged=async(resource,tenantKey)=>{
 };
 const cfg={
   units:{Model:CompanyUnit,fields:["code","name","uqc","decimals","status"],required:["code","name"],search:["code","name","uqc"]},
-  grades:{Model:CustomerGrade,fields:["code","name","discountPct","description","status"],required:["code","name"],search:["code","name","description"]},
+  grades:{Model:CustomerGrade,fields:["code","name","discountPct","description","status"],required:["name"],search:["code","name","description"]},
   "price-lists":{Model:PriceList,fields:["code","name","gradeCode","defaultDiscountPct","status"],required:["code","name"],search:["code","name","gradeCode"]}
 };
 
@@ -80,8 +88,10 @@ for(const [resource,c] of Object.entries(cfg)){
   });
   router.post(`/${resource}`,async(req,res)=>{
     const body={tenantKey:req.auth.tenantKey};for(const k of c.fields)if(req.body[k]!==undefined)body[k]=req.body[k];
+    if(resource==="grades"&&!body.code)body.code=makeId("GRADE");
     if(body.code)body.code=upper(body.code);if(body.gradeCode)body.gradeCode=upper(body.gradeCode);if(body.status)body.status=upper(body.status);
     if(body.discountPct!==undefined)body.discountPct=Number(body.discountPct||0);if(body.defaultDiscountPct!==undefined)body.defaultDiscountPct=Number(body.defaultDiscountPct||0);if(body.decimals!==undefined)body.decimals=Number(body.decimals||0);
+    if(resource==="grades"&&(!Number.isFinite(Number(body.discountPct||0))||Number(body.discountPct||0)<0||Number(body.discountPct||0)>=100))return fail(res,"Discount must be between 0 and 99.99%",400);
     for(const k of c.required)if(!cleanText(body[k]))return fail(res,`${k} is required`,400);
     try{const doc=await c.Model.create(body);await repriceIfGradeChanged(resource,req.auth.tenantKey);ok(res,doc,`${resource} created`,201)}catch(e){if(e?.code===11000)return fail(res,"Duplicate code",409);return fail(res,e.message,400)}
   });
@@ -92,12 +102,13 @@ for(const [resource,c] of Object.entries(cfg)){
   router.delete(`/${resource}/:id`,async(req,res)=>{const doc=await c.Model.findOneAndUpdate({_id:req.params.id,tenantKey:req.auth.tenantKey},{status:"INACTIVE"},{new:true});if(!doc)return fail(res,"Record not found",404);await repriceIfGradeChanged(resource,req.auth.tenantKey);ok(res,doc,"Deactivated");});
   router.post(`/${resource}/bulk-upload`,upload.single("file"),async(req,res)=>{
     if(!req.file?.buffer)return fail(res,"Excel/CSV file is required",400);let rows;try{rows=readRows(req.file.buffer)}catch{return fail(res,"Unable to read file",400)}if(!rows.length)return fail(res,"No rows found",400);
-    const fields=c.fields.map(k=>({key:k,label:k,required:c.required.includes(k),type:["discountPct","defaultDiscountPct","decimals"].includes(k)?"number":undefined}));
+    const fields=c.fields.map(k=>({key:k,label:resource==="grades"?({name:"Grade Name",discountPct:"Grade Discount %",code:"Grade Code"}[k]||k):k,aliases:resource==="grades"?({name:["Name"],discountPct:["Discount","Discount %","discountPct"]}[k]||[]):[],required:c.required.includes(k),type:["discountPct","defaultDiscountPct","decimals"].includes(k)?"number":undefined}));
     const cols=resolveColumns(rows[0],fields);const missing=fields.filter(f=>f.required&&!cols[f.key]).map(f=>f.key);if(missing.length)return fail(res,`Missing column(s): ${missing.join(", ")}`,400);
-    const errors=[],ops=[];rows.forEach((raw,i)=>{const row={tenantKey:req.auth.tenantKey};for(const f of fields){const v=valueFor(raw,cols[f.key],f.type);if(v!==undefined&&v!=="")row[f.key]=v;}if(row.code)row.code=upper(row.code);if(row.gradeCode)row.gradeCode=upper(row.gradeCode);row.status=upper(row.status||"ACTIVE");if(c.required.some(k=>!cleanText(row[k]))){if(errors.length<100)errors.push({row:i+2,error:"Required value missing"});return;}ops.push({updateOne:{filter:{tenantKey:req.auth.tenantKey,code:row.code},update:{$set:row},upsert:true}})});
+    const gradeByName=resource==="grades"?new Map((await CustomerGrade.find({tenantKey:req.auth.tenantKey}).select("code name").lean()).map(g=>[g.name.trim().toLowerCase(),g.code])):new Map();
+    const errors=[],ops=[];rows.forEach((raw,i)=>{const row={tenantKey:req.auth.tenantKey};for(const f of fields){const v=valueFor(raw,cols[f.key],f.type);if(v!==undefined&&v!=="")row[f.key]=v;}if(resource==="grades"){if(cols.discountPct)row.discountPct=Number(String(valueFor(raw,cols.discountPct)||0).replace(/,/g,""));const name=cleanText(row.name).toLowerCase();row.code=gradeByName.get(name)||makeId("GRADE");gradeByName.set(name,row.code);if(!Number.isFinite(Number(row.discountPct||0))||Number(row.discountPct||0)<0||Number(row.discountPct||0)>=100){errors.push({row:i+2,error:"Discount must be between 0 and 99.99%"});return;}}if(row.code)row.code=upper(row.code);if(row.gradeCode)row.gradeCode=upper(row.gradeCode);row.status=upper(row.status||"ACTIVE");if(c.required.some(k=>!cleanText(row[k]))){if(errors.length<100)errors.push({row:i+2,error:"Required value missing"});return;}ops.push({updateOne:{filter:{tenantKey:req.auth.tenantKey,code:row.code},update:{$set:row},upsert:true}})});
     if(!ops.length)return fail(res,"No valid rows",400,{errors});const r=await c.Model.bulkWrite(ops,{ordered:false});await repriceIfGradeChanged(resource,req.auth.tenantKey);ok(res,{received:rows.length,valid:ops.length,inserted:r.upsertedCount||0,updated:r.modifiedCount||0,invalid:rows.length-ops.length,errors},"Bulk upload completed");
   });
-  router.post(`/${resource}/bulk-edit`,async(req,res)=>{const ids=(req.body.selection?.ids||[]).filter(Boolean),changes=req.body.changes||{};if(!ids.length)return fail(res,"Select records",400);const safe={};for(const k of c.fields)if(changes[k]!==undefined&&changes[k]!=="")safe[k]=changes[k];if(!Object.keys(safe).length)return fail(res,"Enter values to change",400);const r=await c.Model.updateMany({_id:{$in:ids},tenantKey:req.auth.tenantKey},{$set:safe});await repriceIfGradeChanged(resource,req.auth.tenantKey);ok(res,{updated:r.modifiedCount},`${r.modifiedCount} updated`)});
+  router.post(`/${resource}/bulk-edit`,async(req,res)=>{const ids=(req.body.selection?.ids||[]).filter(Boolean),changes=req.body.changes||{};if(!ids.length)return fail(res,"Select records",400);const safe={};for(const k of c.fields)if(changes[k]!==undefined&&changes[k]!=="")safe[k]=changes[k];if(!Object.keys(safe).length)return fail(res,"Enter values to change",400);const r=await c.Model.updateMany({_id:{$in:ids},tenantKey:req.auth.tenantKey},{$set:safe},{runValidators:true});await repriceIfGradeChanged(resource,req.auth.tenantKey);ok(res,{updated:r.modifiedCount},`${r.modifiedCount} updated`)});
   router.post(`/${resource}/bulk-delete`,async(req,res)=>{const ids=(req.body.selection?.ids||[]).filter(Boolean);if(!ids.length)return fail(res,"Select records",400);const r=await c.Model.updateMany({_id:{$in:ids},tenantKey:req.auth.tenantKey},{$set:{status:"INACTIVE"}});await repriceIfGradeChanged(resource,req.auth.tenantKey);ok(res,{deleted:r.modifiedCount,soft:true},`${r.modifiedCount} deactivated`)});
 }
 
@@ -110,24 +121,54 @@ router.post("/categories/bulk-edit",async(req,res)=>{const ids=(req.body.selecti
 router.post("/categories/bulk-delete",async(req,res)=>{const ids=(req.body.selection?.ids||[]).filter(Boolean);if(!ids.length)return fail(res,"Select categories",400);const r=await ProductCategory.updateMany({_id:{$in:ids},tenantKey:req.auth.tenantKey},{$set:{status:"INACTIVE"}});ok(res,{deleted:r.modifiedCount,soft:true},`${r.modifiedCount} categories deactivated`)});
 
 
+async function validatePromotionProducts(tenantKey,config){
+  if(config.target?.source!=="DMS_FINAL")return;
+  const ids=[...new Set((config.promotion?.productWise||[]).flatMap(r=>[r.productId,r.freeProduct]).filter(Boolean))];
+  if(ids.length&&await Product.countDocuments({tenantKey,_id:{$in:ids},status:"ACTIVE"})!==ids.length)throw new Error("Promotion products must belong to this company and be active");
+}
+
+router.get("/invoice-adjustments",async(req,res)=>{
+  const items=await InvoiceAdjustmentMaster.find({tenantKey:req.auth.tenantKey}).sort({type:1,title:1}).lean();return ok(res,{items});
+});
+router.post("/invoice-adjustments",async(req,res)=>{
+  if(!isAdminAuth(req.auth))return fail(res,"Superadmin access required",403);
+  try{const doc=await InvoiceAdjustmentMaster.create({...normalizeAdjustmentMaster(req.body),tenantKey:req.auth.tenantKey});return ok(res,doc,"Adjustment created",201);}catch(e){return fail(res,e.message,400);}
+});
+router.put("/invoice-adjustments/:id",async(req,res)=>{
+  if(!isAdminAuth(req.auth))return fail(res,"Superadmin access required",403);
+  try{const doc=await InvoiceAdjustmentMaster.findOneAndUpdate({_id:req.params.id,tenantKey:req.auth.tenantKey},{$set:normalizeAdjustmentMaster(req.body)},{new:true,runValidators:true});if(!doc)return fail(res,"Adjustment not found",404);return ok(res,doc);}catch(e){return fail(res,e.message,400);}
+});
+router.delete("/invoice-adjustments/:id",async(req,res)=>{
+  if(!isAdminAuth(req.auth))return fail(res,"Superadmin access required",403);
+  const doc=await InvoiceAdjustmentMaster.findOneAndUpdate({_id:req.params.id,tenantKey:req.auth.tenantKey},{$set:{status:"INACTIVE"}},{new:true});if(!doc)return fail(res,"Adjustment not found",404);return ok(res,doc);
+});
+router.delete("/price-discount-rules/:id",async(req,res)=>{
+  if(!isAdminAuth(req.auth))return fail(res,"Superadmin access required",403);
+  const doc=await PriceDiscountRule.findOneAndUpdate({_id:req.params.id,tenantKey:req.auth.tenantKey},{$set:{status:"INACTIVE"}},{new:true});if(!doc)return fail(res,"Discount not found",404);return ok(res,doc);
+});
+
 /* Tenant-owned discounts are listed on both Grade Discounts and Price List. */
 router.get("/price-discount-rules", async (req,res) => {
   const items = await PriceDiscountRule.find({tenantKey:req.auth.tenantKey}).sort({mode:1,defaultPct:1,code:1}).lean();
   return ok(res,{items});
 });
 router.post("/price-discount-rules", async (req,res) => {
-  if (!isAdminAuth(req.auth)) return fail(res,"Superadmin access required",403);
-  const code=upper(req.body?.code).replace(/[^A-Z0-9_-]/g,"").slice(0,32);
+  if (!["MASTER","SUPERADMIN"].includes(upper(req.auth.role))) return fail(res,"Superadmin access required",403);
+  const code=upper(req.body?.code || makeId("DISC")).replace(/[^A-Z0-9_-]/g,"").slice(0,32);
   const name=cleanText(req.body?.name).slice(0,90);
   const mode=upper(req.body?.mode||"VARIABLE");
   const defaultPct=Number(req.body?.defaultPct ?? 0);
   if (!code || !name || !["FIXED","VARIABLE"].includes(mode) || !Number.isFinite(defaultPct) || defaultPct<0 || defaultPct>=100) return fail(res,"Valid code, name, FIXED/VARIABLE and discount 0–99.99% are required",400);
-  try { const result=await PriceDiscountRule.create({tenantKey:req.auth.tenantKey,code,name,mode,defaultPct}); return ok(res,result,"Discount created",201); }
+  let config;try{config=validateDiscountSlabs(req.body);await validatePromotionProducts(req.auth.tenantKey,config);}catch(e){return fail(res,e.message,400);}
+  try { const result=await PriceDiscountRule.create({tenantKey:req.auth.tenantKey,code,name,mode,defaultPct,...config}); return ok(res,result,"Discount created",201); }
   catch(e){return fail(res,e?.code===11000?"Discount code already exists":e.message,400);}
 });
 router.put("/price-discount-rules/:id",async(req,res)=>{
-  if (!isAdminAuth(req.auth)) return fail(res,"Superadmin access required",403);
+  if (!["MASTER","SUPERADMIN"].includes(upper(req.auth.role))) return fail(res,"Superadmin access required",403);
+  const prior=await PriceDiscountRule.findOne({_id:req.params.id,tenantKey:req.auth.tenantKey}).lean();
+  if(!prior)return fail(res,"Discount not found",404);
   const changes={};
+  try{Object.assign(changes,validateDiscountSlabs({...prior,...req.body}));await validatePromotionProducts(req.auth.tenantKey,changes);if(prior.target?.source==='DMS_FINAL')await assertPromotionEditable(req.auth.tenantKey,prior,changes.promotion);}catch(e){return fail(res,e.message,e.statusCode||400);}
   if(req.body.name!==undefined)changes.name=cleanText(req.body.name).slice(0,90);
   if(req.body.defaultPct!==undefined){const pct=Number(req.body.defaultPct);if(!Number.isFinite(pct)||pct<0||pct>=100)return fail(res,"Discount must be below 100%",400);changes.defaultPct=pct;}
   if(req.body.mode!==undefined){const mode=upper(req.body.mode);if(!["FIXED","VARIABLE"].includes(mode))return fail(res,"Invalid discount mode",400);changes.mode=mode;}
@@ -142,6 +183,7 @@ router.put("/price-discount-rules/:id",async(req,res)=>{
 /* Product master itself is the price list. Highest active customer grade      */
 /* discount builds the MRP; a customer's own grade reverses that loading.      */
 /* -------------------------------------------------------------------------- */
+router.use('/old-dms-price-list',priceListBulkRoutes);
 router.get("/old-dms-price-list/products", async (req, res) => {
   const page = Math.max(1, Number(req.query.page || 1));
   const limit = Math.min(200, Math.max(10, Number(req.query.limit || 50)));
@@ -189,7 +231,9 @@ router.get("/old-dms-price-list/products", async (req, res) => {
     console.error("price list average-rate lookup failed:", error?.message || error);
   }
 
-  const items = products.map((product) => {
+  const effectiveProducts=await datedProductRates(products);
+  const commonDiscounts=await commonPricingContext(req.auth.tenantKey,{grades:activeGrades,rules:discountRules});
+  const items = effectiveProducts.map((product) => {
     const id = String(product._id);
     const saleHistory = history.sales.get(id);
     const purchaseHistory = history.purchases.get(id);
@@ -205,12 +249,9 @@ router.get("/old-dms-price-list/products", async (req, res) => {
     const fallbackPurchase = purchaseRateOf(product);
     const purchaseRate = averagePurchaseRate > 0 ? averagePurchaseRate : fallbackPurchase;
 
-    // LANDED PRICE is the basis for automatic profit calculation. Use the
-    // product's stored landedCost first. Older products that do not yet have a
-    // landedCost fall back to the existing purchase-rate value.
-    const landedPrice = Number(product.landedCost || 0) > 0
-      ? Number(product.landedCost)
-      : Number(purchaseRate || 0);
+    // Only the product's landed price represents an actual purchase cost.
+    // Missing cost is estimated by the pricing calculator from its Basic.
+    const landedPrice = Number(product.landedCost || 0);
 
     // PROFIT %:
     // ((Market Sale Price - Landed Price) / Landed Price) * 100
@@ -247,23 +288,13 @@ router.get("/old-dms-price-list/products", async (req, res) => {
       },
     );
 
-    const settings = product.priceListSettings?.enabled ? product.priceListSettings : null;
-    let manualPrice = null;
-    if (settings) {
-      const selectedGrade=activeGrades.find(g=>upper(g.code)===upper(settings.targetGradeCode)) || activeGrades.reduce((best,g)=>!best || g.discountPct>best.discountPct?g:best,null);
-      try {
-        manualPrice=calculateDynamicPrice({
-          mode:settings.mode, salePrice:settings.salePrice ?? product.salePrice,
-          mrp:settings.mrp ?? product.mrp,
-          gstRate:product.gstRate,
-          gradePct:selectedGrade?.discountPct||0,
-          rules:discountRules,overrides:settings.discountOverrides||{},pricingStyle:settings.pricingStyle||"LEGACY",
-        });
-      } catch(e) { console.error("Price List manual price invalid",String(product._id),e.message); }
-    }
+    const commonProduct=commonProductPrice(product,commonDiscounts,{landedCost:landedPrice,defaultSalePrice:minimumSalePrice});
+    const settings=commonProduct.priceListSettings,manualPrice=commonProduct.commonPrice;
     return {
       ...product,
+      pricingRevision:productPricingRevision(product,commonDiscounts),
       priceListSettings:settings,
+      commonPricingError:commonProduct.commonPricingError,
       ...(manualPrice ? {
         mrp:manualPrice.mrp, mrpBasicExGst:manualPrice.mrpExGst,
         calculatedSalePrice:manualPrice.salePrice, saleIncludingGst:manualPrice.saleIncludingGst,
@@ -273,44 +304,43 @@ router.get("/old-dms-price-list/products", async (req, res) => {
 
       // Existing fields retained for backward compatibility.
       purchaseRate,
-      priceCostBase: landedPrice,
+      priceCostBase: manualPrice?.landedCost??landedPrice,
       averagePurchaseRate: round2(purchaseRate),
       averageSaleRate: round2(marketSalePrice),
       saleRateIncludingProfit: round2(minimumSalePrice),
 
       // New names used by the Price List page.
-      landedPrice: round2(landedPrice),
+      landedPrice: round2(manualPrice?.landedCost??landedPrice),
+      productLandedPrice: landedPrice,
+      landedCostSource: manualPrice?.landedCostSource??"PRODUCT",
       marketSalePrice: round2(marketSalePrice),
       minimumSalePrice: settings?.minimumSalePrice ?? round2(minimumSalePrice),
 
       purchaseObservations: Number(purchaseHistory?.observations || 0),
       saleObservations: Number(saleHistory?.observations || 0),
-      profitPercentage: round2(profitPercentage),
-      actualProfitPercentage: round2(actualProfit),
+      profitPercentage: manualPrice?.profitPct??round2(profitPercentage),
+      actualProfitPercentage: manualPrice?.profitPct??round2(actualProfit),
 
       // Keep salePrice aligned with the new Minimum Sale Price for consumers of
       // this Price List endpoint. MRP remains the authoritative grade-price base.
-      salePrice: round2(minimumSalePrice),
+      salePrice: manualPrice?.salePrice??round2(minimumSalePrice),
 
       maxGradeDiscountPct: priced.maxGradeDiscountPct,
-      gradeLoading: priced.gradeLoading,
+      gradeLoading: manualPrice?round2(manualPrice.gradeLoadingExact):priced.gradeLoading,
+      regularDiscountLoading: manualPrice?round2(manualPrice.regularDiscountLoadingExact):0,
       gstRate: priced.gstRate,
-      mrp: manualPrice?.mrp ?? priced.mrp,
-      mrpBasicExGst: manualPrice?.mrpExGst ?? mrpBasicExcludingGst(priced.mrp, priced.gstRate),
+      mrp: manualPrice?.mrp ?? 0,
+      mrpBasicExGst: manualPrice?.mrpExGst ?? 0,
       gradePrices: activeGrades.map((grade) => ({
         code: grade.code,
         name: grade.name,
         discountPct: Number(grade.discountPct || 0),
-        basicRate: manualPrice
-          ? calculateDynamicPrice({mode:"MRP_TO_SALE",mrp:manualPrice.mrp,gstRate:product.gstRate,gradePct:grade.discountPct,rules:discountRules,overrides:settings.discountOverrides||{},pricingStyle:settings.pricingStyle||"LEGACY"}).salePrice
-          : gradeBasicFromMrp(priced.mrp, priced.gstRate, grade.discountPct),
-        saleIncludingGst: manualPrice
-          ? calculateDynamicPrice({mode:"MRP_TO_SALE",mrp:manualPrice.mrp,gstRate:product.gstRate,gradePct:grade.discountPct,rules:discountRules,overrides:settings.discountOverrides||{},pricingStyle:settings.pricingStyle||"LEGACY"}).saleIncludingGst
-          : gradeSaleIncludingGstFromMrp(priced.mrp, grade.discountPct),
+        basicRate: manualPrice?protectedGradeBasic(manualPrice,grade.discountPct):0,
+        saleIncludingGst: manualPrice?round2(protectedGradeBasic(manualPrice,grade.discountPct)*(1+product.gstRate/100)):0,
       })),
       lossStatus: minimumSalePrice > 0 && landedPrice > 0 && minimumSalePrice < landedPrice,
-      belowMinimum: profitPercentage < 3,
-      profitColorCode: profitColor(profitPercentage),
+      belowMinimum: (manualPrice?.profitPct??profitPercentage) < 3,
+      profitColorCode: priceListMarginTone(priceListMargin(manualPrice)).toUpperCase(),
       pricingSource: marketSalePrice > 0 ? "SALES_INVOICE_AVERAGE" : "PRODUCT_MASTER",
     };
   });
@@ -321,8 +351,9 @@ router.get("/old-dms-price-list/products", async (req, res) => {
     : items.map(({ actualProfitPercentage, profitColorCode, lossStatus, belowMinimum, ...item }) => item);
   return ok(res, {
     items: safeItems,
+    commonDiscounts,
     maxDiscount,
-    discountRules: discountRules.map(({code,name,mode,defaultPct,status})=>({code,name,mode,defaultPct,status})),
+    discountRules: discountRules.map(({code,name,mode,defaultPct,status,basis,slabMetric,slabs,target,gradeCodes,startsOn,endsOn})=>({code,name,mode,defaultPct,status,basis,slabMetric,slabs,target,gradeCodes,startsOn,endsOn})),
     grades: activeGrades.map((grade) => ({
       code: grade.code,
       name: grade.name,
@@ -337,17 +368,88 @@ router.get("/old-dms-price-list/products", async (req, res) => {
   });
 });
 
+router.get("/old-dms-price-list/common-discounts",async(req,res)=>{
+  try{return ok(res,await commonPricingContext(req.auth.tenantKey));}
+  catch(error){return fail(res,error.message,400);}
+});
+
+router.put("/old-dms-price-list/common-discounts",async(req,res)=>{
+  if(!isAdminAuth(req.auth))return fail(res,"Superadmin access required to edit common discounts",403);
+  if(!req.body.reserves||typeof req.body.reserves!=="object"||Array.isArray(req.body.reserves))return fail(res,"Enter the common discount settings",400);
+  try{
+    const tenantKey=req.auth.tenantKey;
+    const [grades,rules,company,products]=await Promise.all([
+      CustomerGrade.find({tenantKey,status:"ACTIVE"}).lean(),PriceDiscountRule.find({tenantKey,status:"ACTIVE"}).lean(),
+      CompanyProfile.findOne({tenantKey}).select("commonPricingDiscounts").lean(),Product.find({tenantKey,status:"ACTIVE"}).lean(),
+    ]);
+    if(!company)return fail(res,"Company profile not found",404);
+    const version=Number(company.commonPricingDiscounts?.version)||0;
+    if(Number(req.body.expectedVersion)!==version)return fail(res,"Common discounts changed. Refresh before saving.",409);
+    const highest=highestActiveGrade(grades);
+    // Validate percentages, slab overlaps and coverage before changing any data.
+    const regular=regularPriceReserves(req.body.reserves);
+    const gaps=reserveCoverageGaps(regular,rules,[]);
+    if(gaps.length)return fail(res,gaps.join(". "),400);
+    const financialYear=cleanText(req.body.financialYear)||currentFinancialYear();
+    const history=products.length?await historicalAverageRates({tenantKey,financialYear,productIds:products.map(p=>String(p._id))}):{sales:new Map(),purchases:new Map()};
+    const effective=await datedProductRates(products);
+    const context={configured:true,version:version+1,reserves:regular,gradeDiscount:{code:highest?.code||"",percent:Number(highest?.discountPct)||0},highestGradeCode:highest?.code||"",updatedAt:new Date()};
+    const calculated=effective.map(product=>{
+      const id=String(product._id),landed=Number(product.landedCost||0);
+      const minimum=minimumBasicSalePrice(landed,product.minimumProfitPct||3);
+      return commonProductPrice(product,context,{landedCost:landed,defaultSalePrice:Math.max(minimum,Number(history.sales.get(id)?.averageRate)||0),anchorBasic:true});
+    });
+    const filter={tenantKey,...(version?{"commonPricingDiscounts.version":version}:{$or:[{"commonPricingDiscounts.version":0},{"commonPricingDiscounts.version":{$exists:false}}]})};
+    const saved=await CompanyProfile.findOneAndUpdate(filter,{$set:{commonPricingDiscounts:{version:context.version,reserves:context.reserves,updatedBy:String(req.auth.sub||""),updatedAt:context.updatedAt}}},{new:true,runValidators:true});
+    if(!saved)return fail(res,"Common discounts changed. Refresh before saving.",409);
+    let cacheWarning="";
+    if(calculated.length)try{await Product.bulkWrite(calculated.map(product=>({updateOne:{filter:{_id:product._id,tenantKey},update:{$set:{mrp:product.mrp,priceListSettings:product.priceListSettings,...(product.commonPrice?{salePrice:product.commonPrice.salePrice,profitPercentage:product.commonPrice.profitPct}:{} )}}}})),{ordered:false});}
+    catch(error){cacheWarning="Common discounts saved. Some stored prices will refresh on their next read.";}
+    const needsPricing=calculated.filter(product=>product.commonPricingError).map(product=>({id:String(product._id),name:product.name,reason:product.commonPricingError}));
+    return ok(res,{...context,updated:calculated.length-needsPricing.length,needsPricing,cacheWarning},"Common discounts saved for all products");
+  }catch(error){return fail(res,error.message,400);}
+});
+
+router.post("/old-dms-price-list/products/:id/pricing-setup",async(req,res)=>{
+  if(!isAdminAuth(req.auth))return fail(res,"Superadmin access required to create pricing",403);
+  try{
+    const product=await Product.findOne({_id:req.params.id,tenantKey:req.auth.tenantKey,status:"ACTIVE"});
+    if(!product)return fail(res,"Product not found",404);
+    const name=cleanText(req.body.name).slice(0,90);
+    if(!name)return fail(res,"Enter a pricing setup name",400);
+    const [grades,rules]=await Promise.all([CustomerGrade.find({tenantKey:req.auth.tenantKey,status:"ACTIVE"}).lean(),PriceDiscountRule.find({tenantKey:req.auth.tenantKey,status:"ACTIVE"}).lean()]);
+    const common=await commonPricingContext(req.auth.tenantKey,{grades,rules});
+    if(req.body.expectedCommonVersion!==undefined&&Number(req.body.expectedCommonVersion)!==common.version)return fail(res,"Common discounts changed. Refresh the pricing setup.",409);
+    const landedCost=Number(product.landedCost||0);
+    const [effectiveProduct]=await datedProductRates([product.toObject()]);
+    const gstRate=Number(effectiveProduct.gstRate||0);
+    if(Number(req.body.expectedLandedCost)!==round2(landedCost)||Number(req.body.expectedGstRate)!==gstRate)return fail(res,"Landed cost or GST changed. Refresh the pricing setup before saving.",409);
+    const highest=highestActiveGrade(grades);
+    const gradeFloor=Number(highest?.discountPct)||0;
+    const result=calculateProtectedPrice({mode:req.body.mode||"SALE_TO_MRP",salePrice:req.body.salePrice,mrp:req.body.mrp,landedCost,gstRate,reserves:common.reserves,gradePct:gradeFloor,minimumProfitPct:Math.max(3,Number(product.minimumProfitPct)||3),gradeFloor});
+    const gaps=reserveCoverageGaps({...result.regularReserves,gradePct:result.gradeDiscountPct},rules,grades);
+    if(gaps.length)return fail(res,gaps.join(". "),400);
+    product.priceListSettings={enabled:true,name,landedCostSnapshot:result.landedCost,landedCostSource:result.landedCostSource,pricingStyle:PROTECTED_PRICING_STYLE,calculationMethod:PRICING_CALCULATION_METHOD,commonDiscounts:true,commonDiscountVersion:common.version,mode:result.mode,salePrice:result.salePrice,minimumSalePrice:result.salePrice,mrp:result.mrp,discountReserves:result.regularReserves,gradeDiscountPct:result.gradeDiscountPct,targetGradeCode:highest?.code||"",minimumProfitPct:Math.max(3,Number(product.minimumProfitPct)||3),updatedBy:String(req.auth.sub||""),updatedAt:new Date()};
+    product.salePrice=result.salePrice;product.mrp=result.mrp;product.gstRate=gstRate;
+    product.profitPercentage=result.profitPct;
+    await product.save();
+    return ok(res,{id:String(product._id),settings:product.priceListSettings,price:result},"Pricing setup saved",201);
+  }catch(error){return fail(res,error.message,400);}
+});
+
 router.put("/old-dms-price-list/products/:id/manual",async(req,res)=>{
   if(!isAdminAuth(req.auth))return fail(res,"Superadmin access required to edit the Price List",403);
   const product=await Product.findOne({_id:req.params.id,tenantKey:req.auth.tenantKey,status:"ACTIVE"});
   if(!product)return fail(res,"Product not found",404);
   const body=req.body||{};
+  if(Object.keys(body.discountOverrides||{}).length)return fail(res,"Discounts are common to all products. Edit Common discounts instead.",409);
+  if(product.priceListSettings?.pricingStyle===PROTECTED_PRICING_STYLE)return fail(res,"Use Configure pricing to edit this protected setup",409);
   const mode=upper(body.mode||"SALE_TO_MRP");
   if(!["SALE_TO_MRP","MRP_TO_SALE"].includes(mode))return fail(res,"Choose a valid pricing direction",400);
   const gstRate=Number(body.gstRate??product.gstRate??0);
   const salePrice=Number(mode === "SALE_TO_MRP" ? (body.minimumSalePrice ?? body.salePrice ?? product.salePrice ?? 0) : (body.salePrice ?? product.salePrice ?? 0));
   const mrp=Number(body.mrp ?? product.mrp ?? 0);
-  const landedCost=Number(body.landedCost??product.landedCost??0);
+  const landedCost=Number(product.landedCost??0);
   const manualMin=Number(body.minimumSalePrice??0);
   if(![gstRate,salePrice,mrp,landedCost,manualMin].every(n=>Number.isFinite(n)&&n>=0))return fail(res,"Prices and GST must be valid non-negative numbers",400);
   if(!Number.isFinite(gstRate)||gstRate>100)return fail(res,"GST must be 0–100%",400);
@@ -355,16 +457,14 @@ router.put("/old-dms-price-list/products/:id/manual",async(req,res)=>{
     CustomerGrade.find({tenantKey:req.auth.tenantKey,status:"ACTIVE"}).lean(),
     PriceDiscountRule.find({tenantKey:req.auth.tenantKey,status:"ACTIVE"}).lean(),
   ]);
-  const selected=grades.find(g=>upper(g.code)===upper(body.targetGradeCode))||grades.reduce((max,g)=>!max||g.discountPct>max.discountPct?g:max,null);
-  const discountOverrides={};
-  for(const rule of rules){const value=body.discountOverrides?.[rule.code];if(value===undefined)continue;
-    const number=Number(value.percent??rule.defaultPct);
-    if(!Number.isFinite(number)||number<0||number>=100)return fail(res,`Invalid discount for ${rule.code}`,400);
-    discountOverrides[rule.code]={percent:number,enabled:rule.mode==="FIXED"?true:value.enabled!==false};
-  }
+  const selected=highestActiveGrade(grades);
+  const common=await commonPricingContext(req.auth.tenantKey,{grades,rules});
   let result;
-  try{result=calculateDynamicPrice({mode,salePrice,mrp,gstRate,gradePct:selected?.discountPct||0,rules,overrides:discountOverrides,pricingStyle:"ADDITIVE_V2"});}
+  try{result=calculateProtectedPrice({mode,salePrice,mrp,gstRate,landedCost,reserves:common.reserves,gradePct:Number(selected?.discountPct)||0,minimumProfitPct:product.minimumProfitPct||3});}
   catch(e){return fail(res,e.message,400);}
+  const minimum=minimumBasicSalePrice(landedCost,Math.max(3,Number(product.minimumProfitPct)||3));
+  const actualBasic=result.mrp/(1+gstRate/100)*result.discountFactor;
+  if(Math.min(result.salePrice,actualBasic)+1e-8<minimum)return fail(res,`Basic sale price must be at least ${minimum.toFixed(2)} after GST and discounts (landed cost + minimum profit)`,400);
   if(result.salePrice===0&&result.mrp===0)return fail(res,"Enter a sale price or MRP greater than zero",400);
   product.gstRate=gstRate;
   product.landedCost=landedCost;
@@ -372,8 +472,8 @@ router.put("/old-dms-price-list/products/:id/manual",async(req,res)=>{
   product.salePrice=result.salePrice;
   if(body.name!==undefined){const name=cleanText(body.name);if(!name)return fail(res,"Product name required",400);product.name=name;}
   if(body.sku!==undefined){const sku=cleanText(body.sku);if(!sku)return fail(res,"SKU required",400);product.sku=sku;}
-  product.priceListSettings={enabled:true,mode,pricingStyle:"ADDITIVE_V2", salePrice:result.salePrice,mrp:result.mrp,
-    targetGradeCode:selected?.code||"",discountOverrides,
+  product.priceListSettings={enabled:true,mode,pricingStyle:PROTECTED_PRICING_STYLE,calculationMethod:PRICING_CALCULATION_METHOD,commonDiscounts:true,commonDiscountVersion:common.version,discountReserves:result.regularReserves,gradeDiscountPct:result.gradeDiscountPct,landedCostSnapshot:result.landedCost,landedCostSource:result.landedCostSource,salePrice:result.salePrice,mrp:result.mrp,
+    targetGradeCode:selected?.code||"",
     minimumSalePrice:result.salePrice,updatedBy:String(req.auth.sub||""),updatedAt:new Date()};
   try{await product.save();}catch(e){return fail(res,e?.code===11000?"SKU already exists":e.message,400);}
   return ok(res,{id:product._id,price:result},"Price List updated");
@@ -494,10 +594,11 @@ router.get("/price-lists/:code/products",async(req,res)=>{
   const priceList=await PriceList.findOne({tenantKey:req.auth.tenantKey,code:upper(req.params.code),status:"ACTIVE"}).lean();if(!priceList)return fail(res,"Price list not found",404);
   const page=Math.max(1,Number(req.query.page||1)),limit=Math.min(200,Math.max(10,Number(req.query.limit||50))),q=cleanText(req.query.q),f={tenantKey:req.auth.tenantKey,status:"ACTIVE"};if(q)f.$or=[{sku:new RegExp(q,"i")},{name:new RegExp(q,"i")},{category:new RegExp(q,"i")}];
   const[products,total]=await Promise.all([Product.find(f).sort({name:1}).skip((page-1)*limit).limit(limit).lean(),Product.countDocuments(f)]);const overrides=await PriceListItem.find({tenantKey:req.auth.tenantKey,priceListCode:priceList.code,productId:{$in:products.map(p=>String(p._id))}}).lean();const om=new Map(overrides.map(o=>[o.productId,o]));
-  const items=products.map(p=>{
+  const effectiveProducts=await applySavedCommonPrices(await datedProductRates(products),req.auth.tenantKey);
+  const items=effectiveProducts.map(p=>{
     const o=om.get(String(p._id));
     const discount=Number(o?.overrideDiscountPct??priceList.defaultDiscountPct??0);
-    const autoPrice=gradeBasicFromMrp(Number(p.mrp||0),Number(p.gstRate||0),discount);
+    const autoPrice=gradeBasicFromMrp(Number(p.mrp||0),Number(p.gstRate||0),discount,p.priceListSettings?.calculationMethod);
     return {...p,priceListCode:priceList.code,gradeCode:priceList.gradeCode,discountPct:discount,price:Number(o?.overridePrice??autoPrice),manualOverride:o?.overridePrice!=null};
   });
   ok(res,{priceList,items,meta:pageMeta(page,limit,total)});

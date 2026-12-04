@@ -1,3 +1,5 @@
+import {datedProductRates} from "../services/hsnRateHistory.js";
+import {applySavedCommonPrices} from "../services/commonPricingDiscounts.js";
 import express from "express";
 import multer from "multer";
 import path from "path";
@@ -266,13 +268,14 @@ router.get("/", async (req, res) => {
 
   const [items, total] = await Promise.all([
     Product.find(filter)
-      .sort({ createdAt: -1 })
+      .sort({ createdAt: -1, _id: -1 })
       .skip((page - 1) * limit)
       .limit(limit)
       .lean(),
     Product.countDocuments(filter),
   ]);
 
+  const effectiveItems=await applySavedCommonPrices(await datedProductRates(items,req.query.date),req.auth.tenantKey);
   const packingCodes = Array.from(new Set(items.map((item) => upper(item.packingUnit)).filter(Boolean)));
   const companyUnits = packingCodes.length
     ? await CompanyUnit.find({ tenantKey: req.auth.tenantKey, code: { $in: packingCodes } }).select("code name").lean()
@@ -286,7 +289,7 @@ router.get("/", async (req, res) => {
 
   const admin = isAdminAuth(req.auth);
   return ok(res, {
-    items: items.map((product) => {
+    items: effectiveItems.map((product) => {
       const shaped = {
         ...product,
         packingUnitName: product.packingUnit
@@ -330,6 +333,7 @@ router.post("/", async (req, res) => {
     body.category = cleanText(body.category);
     body.subCategory = cleanText(body.subCategory);
     if (!body.name) return fail(res, "Product Name is required", 400);
+    if(!body.category||!body.subCategory)return fail(res,"Category and Sub Category are required",400);
     body.warehouseId = cleanText(body.warehouseId);
     if (!body.warehouseId) return fail(res, "Warehouse is required for Product", 400);
     const warehouse = await GenericRecord.findOne({_id:body.warehouseId,tenantKey:req.auth.tenantKey,app:"dms",resource:"warehouses",status:"ACTIVE"}).lean();
@@ -485,6 +489,7 @@ router.post("/bulk-preview", upload.single("file"), async (req, res) => {
     }
 
     const issues = [];
+    if(!cleanText(row.category)||!cleanText(row.subCategory))issues.push("Category and Sub Category are required");
     if (!row.name) issues.push("Product Name is blank");
     if (!row.warehouseId) issues.push("Warehouse is blank");
     if (row.hsnCode && !row.hsnDescription) issues.push("HSN/SAC was not found in MASTER");
@@ -576,6 +581,7 @@ router.post("/bulk-commit", async (req, res) => {
         ...(admin ? { minimumProfitPct: source.minimumProfitPct } : {}),
       };
 
+      if(!body.category||!body.subCategory)throw new Error("Category and Sub Category are required");
       if (!body.name) throw new Error("Product Name is required");
       if (!body.warehouseId || !warehouseIds.has(String(body.warehouseId))) {
         throw new Error("Select a valid active Warehouse");
@@ -783,6 +789,7 @@ router.post("/bulk-upload", upload.single("file"), async (req, res) => {
     }
 
     const gstWasProvided = row.gstRate !== undefined && row.gstRate !== "";
+    if(!cleanText(row.category)||!cleanText(row.subCategory)){errors.push({row:index+2,error:"Category and Sub Category are required"});return;}
     row.sku = upper(row.sku);
     row.hsnCode = upper(row.hsnCode);
     row.basicUnit = upper(row.basicUnit || "PCS");
@@ -1084,6 +1091,14 @@ router.delete("/:id/images/:fileId", async (req, res) => {
   }
 });
 
+router.get("/:id",async(req,res)=>{
+  const product=await Product.findOne({_id:req.params.id,tenantKey:req.auth.tenantKey}).lean();
+  if(!product)return fail(res,"Product not found",404);
+  const [effectiveProduct]=await applySavedCommonPrices(await datedProductRates([product],req.query.date),req.auth.tenantKey);
+  if(!isAdminAuth(req.auth)){delete effectiveProduct.minimumProfitPct;delete effectiveProduct.pricingScheme;}
+  return ok(res,effectiveProduct);
+});
+
 router.put("/:id", async (req, res) => {
   try {
     const existing = await Product.findOne({
@@ -1121,6 +1136,7 @@ router.put("/:id", async (req, res) => {
     if (changes.name !== undefined) changes.name = cleanText(changes.name);
     if (changes.category !== undefined) changes.category = cleanText(changes.category);
     if (changes.subCategory !== undefined) changes.subCategory = cleanText(changes.subCategory);
+    if(!cleanText(changes.category??existing.category)||!cleanText(changes.subCategory??existing.subCategory))return fail(res,"Category and Sub Category are required",400);
     if (changes.warehouseId !== undefined) {
       changes.warehouseId = cleanText(changes.warehouseId);
       if (!changes.warehouseId) return fail(res, "Warehouse is required for Product", 400);

@@ -1,3 +1,14 @@
+import {minimumBasicSalePrice,PROTECTED_PRICING_STYLE} from "../services/protectedPriceSetup.js";
+import {invoiceChargeOptions} from "../services/invoiceChargeOptions.js";
+import {applySavedCommonPrices} from "../services/commonPricingDiscounts.js";
+import {hsnRecordsForCodes,hsnRateOnDate} from "../services/hsnRateHistory.js";
+import { buildInvoiceTaxSummary, calculateInvoiceLine, allocateMoney, savedInvoiceBasicRate } from "../services/invoiceMath.js";
+import {releasePromotionRewards} from "../services/promotionRewardService.js";
+import {purchaseTaxTreatment,allocatePurchaseTax} from "../services/purchaseInvoiceRules.js";
+import {customerGstin} from "../utils/customerGstin.js";
+import {invoiceAssetBuffer} from "../services/invoiceAssetsService.js";
+import {buildCustomerReceivableLedger} from "../services/customerReceivableLedgerService.js";
+import {companySalesTurnover} from "../services/companySalesTurnoverService.js";
 import express from "express";
 import mongoose from "mongoose";
 import PDFDocument from "pdfkit";
@@ -10,9 +21,9 @@ import path from "path";
 import {
   Product,
   CustomerLink,
+  CustomerGrade,
   User,
   CompanyLedger,
-  CustomerGrade,
   GlobalCustomer,
   CompanyProfile,
   CompanyUnit,
@@ -377,6 +388,8 @@ async function customerTransportSnapshot({
     matchType: cleanText(selected.matchType || matched.matchType || "CITY"),
     globalTransporterId: cleanText(transporter.globalTransporterId),
     transporterNameSnapshot: cleanText(transporter.name),
+    transporterAddressSnapshot: cleanText(baseStation?.address || transporter.address),
+    transporterMobileSnapshot: cleanText(transporter.mobile || baseStation?.contacts?.find(row => row.active !== false && row.phone)?.phone),
     bookingStationId: baseStation?.stationId || selected.stationId || "",
     bookingStationNameSnapshot:
       baseStation?.name || selected.baseStationName || "",
@@ -404,47 +417,10 @@ async function customerTransportSnapshot({
 }
 
 function billLevelTaxSummary(items = [], billDiscount = 0, otherCharges = 0) {
-  const groups = new Map();
-  let subtotal = 0,
-    maxGst = 0;
-  for (const item of items || []) {
-    const taxable = Math.max(0, Number(item?.taxable || 0)),
-      rate = Math.max(0, Number(item?.gstRateSnapshot || 0)),
-      hsn = String(item?.hsnSnapshot || "NA"),
-      key = `${hsn}|${rate}`;
-    const group = groups.get(key) || { taxable: 0, rate };
-    group.taxable += taxable;
-    groups.set(key, group);
-    subtotal += taxable;
-    maxGst = Math.max(maxGst, rate);
-  }
-  subtotal = round2(subtotal);
-  const discount = Math.min(subtotal, Math.max(0, Number(billDiscount || 0))),
-    discountedBase = round2(Math.max(0, subtotal - discount)),
-    charges = Math.max(0, Number(otherCharges || 0));
-  let itemTaxTotal = 0;
-  for (const group of groups.values()) {
-    const share = subtotal > 0 ? group.taxable / subtotal : 0;
-    const adjustedTaxable = round2(
-      Math.max(0, group.taxable - discount * share),
-    );
-    itemTaxTotal += round2((adjustedTaxable * group.rate) / 100);
-  }
-  itemTaxTotal = round2(itemTaxTotal);
-  const chargesTax = round2((charges * maxGst) / 100),
-    taxableTotal = round2(discountedBase + charges),
-    taxTotal = round2(itemTaxTotal + chargesTax);
-  return {
-    subtotal,
-    discount,
-    charges,
-    discountedBase,
-    maxGst,
-    itemTaxTotal,
-    chargesTax,
-    taxableTotal,
-    taxTotal,
-  };
+  const summary = buildInvoiceTaxSummary(items, billDiscount, otherCharges);
+  const chargesTax = summary.rows.find(row => row.isCharge)?.tax || 0;
+  return { ...summary, discountedBase: round2(summary.subtotal - summary.discount),
+    maxGst: summary.maxRate, itemTaxTotal: round2(summary.taxTotal - chargesTax), chargesTax };
 }
 
 async function resolveReceiptCustomer(tenantKey, value) {
@@ -541,13 +517,19 @@ const voucherPartyId = (type, rawId) => type === "CUSTOMER" ? String(rawId) : `$
 router.get("/voucher-party-options", async (req, res) => {
   try {
     const tenantKey = req.auth.tenantKey;
-    const [customers, users, transporters] = await Promise.all([
+    const includeSystemCash = req.query.includeSystemCash === "1";
+    const [customers, users, transporters, cashParty] = await Promise.all([
       CustomerLink.find({tenantKey,status:"ACTIVE",systemKey:{$ne:"CASH"},"accountingProfile.systemAccountCode":{$ne:"SYS_CASH"}}).select("globalCustomerId localName displayIdentifier partyType").lean(),
       User.find({tenantKey,status:"ACTIVE",systemManaged:{$ne:true}}).select("_id name employeeId role ledgerNodeKind parentLedgerAccountId tallyAccountTypeName tallyAccountTypeCode").lean(),
       Transporter.find({tenantKey,status:"ACTIVE"}).select("_id name gstin pan").lean(),
+      // Only the Bank/Cash Create Transaction form requests this option.
+      // Use the existing tenant-specific locked CASH customer record; its
+      // matching ledger-user record is deliberately not a second option.
+      includeSystemCash ? CustomerLink.findOne({tenantKey,status:"ACTIVE",systemKey:"CASH",systemManaged:true,"accountingProfile.systemAccountCode":"SYS_CASH"}).select("globalCustomerId").lean() : null,
     ]);
     const userById = new Map(users.map(x=>[String(x._id),x]));
     const items = [
+      ...(cashParty?.globalCustomerId ? [{type:"CASH_ACCOUNT",id:cashParty.globalCustomerId,name:"CASH",identifier:"CASH",subtype:"System cash account",systemManaged:true,accountCode:"SYS_CASH"}] : []),
       ...customers.map(x=>({type:"CUSTOMER",id:x.globalCustomerId,name:x.localName||x.displayIdentifier||"",identifier:x.displayIdentifier||"",subtype:x.partyType||""})),
       ...users.filter(x=>x.ledgerNodeKind!=="GROUP").map(x=>{
         const labels=[],seen=new Set();let parent=userById.get(String(x.parentLedgerAccountId||""));
@@ -951,35 +933,20 @@ router.post("/:type/bulk-delete", async (req, res, next) => {
 });
 
 const floor2 = (n) => Math.floor((Number(n) || 0) * 100) / 100;
-const ceil2 = (n) => Math.ceil((Number(n) || 0) * 100) / 100;
 const round2 = (n) => Number((Number(n) || 0).toFixed(2));
 const basicFromSaleGst = (sale, gstPct) =>
-  ceil2(Number(sale || 0) / (1 + Number(gstPct || 0) / 100));
+  Number(sale || 0) / (1 + Number(gstPct || 0) / 100);
 const saleFromBasicGst = (basic, gstPct) =>
   round2(Number(basic || 0) * (1 + Number(gstPct || 0) / 100));
-const basicAfterGradeDiscount = (basic, gradePct) => {
-  const base = Math.max(0, Number(basic || 0));
-  const pct = Math.min(100, Math.max(0, Number(gradePct || 0)));
-  return floor2(base * (1 - pct / 100));
-};
-
-async function resolvedProductRate({ customer, product, row }) {
-  // Never trust row.gradeDiscountPct from the browser. The selected customer's
-  // current grade percentage is resolved from CUSTOMER GRADES before pricing.
-  const gradePct = Number(customer.gradeDiscountPct || 0);
-  let saleRate = Number(row.saleRate ?? 0);
-  if (!saleRate) {
-    const gstRate = Number(row.gstRate ?? product.gstRate ?? 0);
-    // MRP is authoritative for default grade pricing. Remove GST from MRP,
-    // then apply the selected customer's grade discount. This matches the
-    // grade-wise Price List and prevents Product.salePrice drift from changing
-    // invoice defaults. Older products without MRP keep the salePrice fallback.
-    const customerBasic = Number(product.mrp || 0) > 0
-      ? gradeBasicFromMrp(product.mrp, gstRate, gradePct)
-      : basicAfterGradeDiscount(Number(product.salePrice || 0), gradePct);
-    saleRate = saleFromBasicGst(customerBasic, gstRate);
-  }
-  return { saleRate, gradeDiscountPct: gradePct };
+function resolvedProductRate({ product, row, gradeDiscountPct = 0 }) {
+  const gstRate = Number(row.gstRate ?? product.gstRate ?? 0);
+  const basic = Number(product.mrp || 0) > 0
+    ? gradeBasicFromMrp(product.mrp, gstRate, gradeDiscountPct, product.priceListSettings?.calculationMethod)
+    : round2(Number(product.salePrice || 0) * (1 - gradeDiscountPct / 100));
+  const hasSaleRate = row.saleRate != null && row.saleRate !== "";
+  const basicRate = Number(row.basicRate ?? (hasSaleRate ? basicFromSaleGst(row.saleRate, gstRate) : basic));
+  const saleRate = hasSaleRate ? Number(row.saleRate) : saleFromBasicGst(basicRate, gstRate);
+  return { saleRate, basicRate };
 }
 
 function formatSalesInvoiceNumber(prefix, serial, suffix) {
@@ -1721,6 +1688,7 @@ export async function calculateSalesInvoice({
   body,
   existingInvoice = null,
 }) {
+  if(body.cashDiscountVerificationId)throw Object.assign(new Error("Invoice discount payment verification has been removed"),{statusCode:410});
   const tenantKey = auth.tenantKey,
     date = transactionDate(body.date),
     financialYear =
@@ -1739,20 +1707,11 @@ export async function calculateSalesInvoice({
     throw Object.assign(new Error("Active approved customer is required"), {
       statusCode: 400,
     });
-  // CUSTOMER GRADES is the authoritative source for the discount percentage.
-  // CustomerLink.gradeDiscountPct is only a cache and may be stale if a grade
-  // was edited after the customer was assigned to it.
-  const liveGrade = customer.gradeCode
-    ? await CustomerGrade.findOne({
-        tenantKey,
-        code: upper(customer.gradeCode),
-        status: "ACTIVE",
-      })
-        .select("code name discountPct")
-        .lean()
+  // Read the assigned grade from its active master, never the browser/cache.
+  const liveGrade = !existingInvoice && customer.gradeCode
+    ? await CustomerGrade.findOne({tenantKey, code: upper(customer.gradeCode), status: "ACTIVE"}).select("code discountPct").lean()
     : null;
-  customer.gradeDiscountPct = liveGrade ? Number(liveGrade.discountPct || 0) : 0;
-  customer.gradeName = liveGrade?.name || "";
+  const customerGradePct = Math.min(100, Math.max(0, Number(liveGrade?.discountPct) || 0));
   // Historical/bulk Sales-with-Product imports may be posted before transporter
   // masters are completed. This bypass is explicit and is NOT enabled for normal
   // sales invoice creation. Transporter can be assigned/cleaned up afterwards.
@@ -1830,12 +1789,14 @@ export async function calculateSalesInvoice({
   const ids = Array.from(
     new Set(requested.map((x) => String(x.productId || "")).filter(Boolean)),
   );
-  const products = await Product.find({
+  let products = await Product.find({
     tenantKey,
     _id: { $in: ids },
     status: "ACTIVE",
   });
+  if(!isQuickEntryImport&&!existingInvoice&&firm.company?.commonPricingDiscounts?.reserves)products=await applySavedCommonPrices(products,tenantKey,{company:firm.company});
   const pm = new Map(products.map((p) => [String(p._id), p]));
+  const hsnRates=await hsnRecordsForCodes([...products.map(product=>product.hsnCode),...requested.map(row=>row.hsnCode)]);
   const packingCodes = Array.from(
     new Set(products.map((p) => upper(p.packingUnit)).filter(Boolean)),
   );
@@ -1903,32 +1864,23 @@ export async function calculateSalesInvoice({
         ),
         { statusCode: 409 },
       );
-    const { saleRate, gradeDiscountPct: liveGradeDiscountPct } = await resolvedProductRate({
-      customer,
-      product: p,
-      row,
-    });
-    // Order-linked invoices must keep the grade captured when the order was
-    // placed, not silently replace it with today's customer grade. Grade is
-    // derived from the persisted order, not an editable browser payload.
-    const savedOrderItem = orderBillingId
-      ? (sourceOrderForWarehouse?.items || []).find((x) => String(x.productId) === String(p._id))
-      : null;
-    const gradeDiscountPct = savedOrderItem
-      ? Math.max(0, Math.min(100, Number(savedOrderItem.gradeDiscountPct ?? savedOrderItem.discountPct ?? 0)))
-      : liveGradeDiscountPct;
-    const gstRate = Number(row.gstRate ?? p.gstRate ?? 0),
-      basicRate = Number(row.basicRate || basicFromSaleGst(saleRate, gstRate)),
-      itemDiscountPct = Number(row.discountPct || 0);
-    const effectiveRate = round2(basicRate * (1 - itemDiscountPct / 100));
+    const hsn=hsnRates.get(p.hsnCode);
+    const gstRate = hsn?.rateHistory?.length ? hsnRateOnDate(hsn,date).gstRate : Number(row.gstRate ?? p.gstRate ?? 0);
+    const savedGradeItem = (existingInvoice?.items || sourceOrderForWarehouse?.items || []).find(item => String(item.productId) === String(p._id));
+    const gradeDiscountPct = savedGradeItem
+      ? Number(savedGradeItem.gradeDiscountPct ?? (existingInvoice ? 0 : savedGradeItem.discountPct) ?? 0)
+      : customerGradePct;
+    // Explicit Basic/Sale rates already include initial grade pricing.
+    const { saleRate, basicRate } = resolvedProductRate({ product: p, row: {...row, gstRate}, gradeDiscountPct });
+    if (![qty, basicRate, saleRate, gstRate].every(Number.isFinite) || basicRate < 0 || saleRate < 0 || gstRate < 0 || gstRate > 100)
+      throw Object.assign(new Error(`Invalid quantity/rate for ${p.name}`), { statusCode: 400 });
+    const { effectiveRate, taxable, tax } = calculateInvoiceLine({ qty, rate: basicRate, gstRate });
     const avgPurchase = Number(
       averages.purchases.get(String(p._id))?.averageRate || 0,
     );
     const purchaseCost = avgPurchase > 0 ? avgPurchase : purchaseRateOf(p);
-    const taxable = round2(effectiveRate * qty),
-      tax = round2((taxable * gstRate) / 100),
-      cgst = gstType === "IGST" ? 0 : round2(tax / 2),
-      sgst = gstType === "IGST" ? 0 : round2(tax / 2),
+    const cgst = gstType === "IGST" ? 0 : round2(tax / 2),
+      sgst = gstType === "IGST" ? 0 : round2(tax - cgst),
       igst = gstType === "IGST" ? tax : 0;
     lineSubtotal += taxable;
     taxTotal += tax;
@@ -1955,7 +1907,8 @@ export async function calculateSalesInvoice({
         avgPurchase || p.averagePurchasePrice || 0,
       ),
       rate: saleRate,
-      discountPct: itemDiscountPct,
+      basicRate,
+      discountPct: 0,
       effectiveRate,
       taxable,
       gstRateSnapshot: gstRate,
@@ -1971,23 +1924,26 @@ export async function calculateSalesInvoice({
       marginColor: effectiveRate < purchaseCost ? "RED" : "GREEN",
     });
   }
-  const billDiscount = Number(body.billDiscount || 0),
-    otherCharges = Number(body.otherCharges || 0);
-  const billTax = billLevelTaxSummary(items, billDiscount, otherCharges);
+  lineSubtotal = round2(lineSubtotal);
+  const billDiscount = 0;
+  const otherCharges = Number(body.otherCharges || 0);
+  const billTax = billLevelTaxSummary(items, 0, otherCharges);
+  allocatePurchaseTax(items, billTax, gstType);
 
-  // Billing must never go below purchase cost. The item stays selectable/editable;
-  // only posting is rejected. Bill-level discounts are proportionately applied
-  // before the final comparison so a discount cannot silently push a line below cost.
-  const discountFactor =
-    billTax.subtotal > 0
-      ? Math.max(0, (billTax.subtotal - billTax.discount) / billTax.subtotal)
-      : 1;
+  // Validate the entered billing rate against purchase cost and minimum profit.
   const belowPurchase = [];
   for (const item of items) {
     const finalBillingRate = round2(
-      Number(item.effectiveRate || 0) * discountFactor,
+      Number(item.effectiveRate || 0),
     );
     const purchaseCost = Number(item.landedCostSnapshot || 0);
+    const product=pm.get(String(item.productId));
+    if(!isQuickEntryImport&&product?.priceListSettings?.pricingStyle===PROTECTED_PRICING_STYLE){
+      const landed=Number(product.landedCost)>0?Number(product.landedCost):purchaseCost||Number(product.priceListSettings.landedCostSnapshot)||0;
+      if(product.priceListSettings.commonDiscounts&&!(landed>0))throw Object.assign(new Error(`${item.nameSnapshot}: set a landed cost before billing with common pricing.`),{statusCode:409});
+      const minimum=minimumBasicSalePrice(landed,Math.max(3,Number(product.minimumProfitPct)||3));
+      if(Number(item.effectiveRate)+1e-8<minimum)throw Object.assign(new Error(`${item.nameSnapshot}: billing must be at least ${minimum.toFixed(2)} (landed cost + minimum profit). Increase the billing price.`),{statusCode:409});
+    }
     if (purchaseCost > 0 && finalBillingRate + 0.005 < purchaseCost) {
       belowPurchase.push({
         productId: item.productId,
@@ -2004,7 +1960,7 @@ export async function calculateSalesInvoice({
     const first = belowPurchase[0];
     throw Object.assign(
       new Error(
-        `${first.product}: billing price ₹${first.billingRate.toFixed(2)} is below purchase price ₹${first.purchaseRate.toFixed(2)}. Increase the billing rate or reduce discount.`,
+        `${first.product}: billing price ₹${first.billingRate.toFixed(2)} is below purchase price ₹${first.purchaseRate.toFixed(2)}. Increase the billing rate.`,
       ),
       { statusCode: 409, details: { belowPurchase } },
     );
@@ -2043,7 +1999,9 @@ export async function calculateSalesInvoice({
         },
       );
   }
+  assertInvoiceClientTotals(body, { subtotal: round2(lineSubtotal), taxableTotal, taxTotal, grandTotal }, "Sales");
   return {
+    appliedPromotionRewards: [],
     tenantKey,
     financialYear,
     customer,
@@ -2054,6 +2012,9 @@ export async function calculateSalesInvoice({
     warehouseId,
     items,
     lineSubtotal,
+    chargeOptions: invoiceChargeOptions(body.chargeOptions ?? existingInvoice?.chargeOptions),
+    adjustments: normalizedPurchaseAdjustments(body.adjustments).filter(row => row.type === "Charges"),
+    billDiscount,manualBillDiscount:0,variableDiscountTotal:0,appliedVariableDiscounts:[],
     taxTotal,
     grossProfit,
     taxableTotal,
@@ -2826,7 +2787,9 @@ router.post("/sales-invoices", async (req, res) => {
       addressSnapshot: calc.customerAddress?.address || "",
       items: calc.items,
       subtotal: calc.lineSubtotal,
-      billDiscount: Number(req.body.billDiscount || 0),
+      chargeOptions: calc.chargeOptions,
+      adjustments: calc.adjustments,
+      billDiscount: calc.billDiscount,manualBillDiscount:calc.manualBillDiscount,variableDiscountTotal:calc.variableDiscountTotal,appliedVariableDiscounts:calc.appliedVariableDiscounts,
       otherCharges: Number(req.body.otherCharges || 0),
       taxableTotal: calc.taxableTotal,
       taxTotal: calc.taxTotal,
@@ -2874,6 +2837,7 @@ router.post("/sales-invoices", async (req, res) => {
       createdBy: req.auth.sub,
       createdByNameSnapshot: req.auth.name || "",
     });
+
 
     // Performa invoices are intentionally non-posting documents: no stock
     // movement, no ledger/customer receivable, no order lifecycle movement.
@@ -3042,7 +3006,9 @@ router.put("/sales-invoices/:id", requireObjectIdParam, async (req, res) => {
         req.body.addressSnapshot || calc.customerAddress?.address || "";
       existing.items = calc.items;
       existing.subtotal = calc.lineSubtotal;
-      existing.billDiscount = Number(req.body.billDiscount || 0);
+      existing.chargeOptions = calc.chargeOptions;
+      existing.adjustments = calc.adjustments;
+      existing.billDiscount = calc.billDiscount;existing.manualBillDiscount=calc.manualBillDiscount;existing.variableDiscountTotal=calc.variableDiscountTotal;existing.appliedVariableDiscounts=calc.appliedVariableDiscounts;
       existing.otherCharges = Number(req.body.otherCharges || 0);
       existing.taxableTotal = calc.taxableTotal;
       existing.taxTotal = calc.taxTotal;
@@ -3182,7 +3148,9 @@ router.put("/sales-invoices/:id", requireObjectIdParam, async (req, res) => {
       req.body.addressSnapshot || calc.customer.addresses?.[0]?.address || "";
     existing.items = calc.items;
     existing.subtotal = calc.lineSubtotal;
-    existing.billDiscount = Number(req.body.billDiscount || 0);
+    existing.chargeOptions = calc.chargeOptions;
+    existing.adjustments = calc.adjustments;
+    existing.billDiscount = calc.billDiscount;existing.manualBillDiscount=calc.manualBillDiscount;existing.variableDiscountTotal=calc.variableDiscountTotal;existing.appliedVariableDiscounts=calc.appliedVariableDiscounts;
     existing.otherCharges = Number(req.body.otherCharges || 0);
     existing.taxableTotal = calc.taxableTotal;
     existing.taxTotal = calc.taxTotal;
@@ -3300,30 +3268,25 @@ router.post(
       const invoiceDate =
         req.body.invoiceDate || req.body.date || new Date().toISOString();
       const items = (performa.items || []).map((it) => {
-        const discountPct = Number(it.discountPct || 0);
-        const divisor = 1 - discountPct / 100;
-        const basicRate =
-          divisor > 0.000001
-            ? Number(it.effectiveRate || 0) / divisor
-            : basicFromSaleGst(it.rate, it.gstRateSnapshot);
+        const basicRate = savedInvoiceBasicRate(it);
         return {
           productId: String(it.productId || ""),
           qty: Number(it.qty || 0),
           mrp: Number(it.mrpSnapshot || 0),
           saleRate: Number(it.rate || 0),
           basicRate,
-          discountPct,
           gstRate: Number(it.gstRateSnapshot || 0),
         };
       });
       const calcBody = {
+        chargeOptions: invoiceChargeOptions(performa.chargeOptions),
         date: invoiceDate,
         customerGlobalId: performa.customerGlobalId,
         warehouseId: performa.warehouseId,
         transporterId: performa.transportAssignment?.transporterId || "",
         gstType: performa.gstType,
-        billDiscount: Number(performa.billDiscount || 0),
         otherCharges: Number(performa.otherCharges || 0),
+        adjustments: performa.adjustments,
         orderNo: performa.orderNo,
         arn: performa.arn,
         noOfPackages: Number(performa.noOfPackages || 0),
@@ -3334,7 +3297,7 @@ router.post(
         items,
       };
       // This is the point at which a quote becomes a real sale. Re-check stock,
-      // live customer grade pricing and credit rules using the normal invoice engine.
+      // current product pricing and credit rules using the normal invoice engine.
       const calc = await calculateSalesInvoice({ auth: req.auth, body: calcBody });
       let series;
       if (!isRegisteredParty(calc.customer)) {
@@ -3387,8 +3350,11 @@ router.post(
         addressSnapshot: calc.customerAddress?.address || performa.addressSnapshot || "",
         items: calc.items,
         subtotal: calc.lineSubtotal,
-        billDiscount: Number(performa.billDiscount || 0),
+      chargeOptions: calc.chargeOptions,
+      adjustments: calc.adjustments,
+        billDiscount:calc.billDiscount,manualBillDiscount:calc.manualBillDiscount,variableDiscountTotal:calc.variableDiscountTotal,appliedVariableDiscounts:calc.appliedVariableDiscounts,
         otherCharges: Number(performa.otherCharges || 0),
+        adjustments: performa.adjustments,
         taxableTotal: calc.taxableTotal,
         taxTotal: calc.taxTotal,
         roundOff: calc.roundOff,
@@ -3605,6 +3571,7 @@ router.delete("/sales-invoices/:id", requireObjectIdParam, async (req, res) => {
     });
   }
 
+  await releasePromotionRewards(req.auth.tenantKey,invoice.appliedPromotionRewards||[]);
   const deletedPayload = {
     _id: String(invoice._id),
     invoiceNo: invoice.invoiceNo,
@@ -3683,7 +3650,7 @@ async function storeDeliveryFiles({ tenantKey, invoiceNo, files = [] }) {
   return saved;
 }
 
-async function invoicePrintContext({
+export async function invoicePrintContext({
   tenantKey,
   financialYear,
   invoice,
@@ -3695,7 +3662,9 @@ async function invoicePrintContext({
       tenantKey,
       globalCustomerId: invoice.customerGlobalId,
     }).lean());
-  const [company, bank, ledgerSigned, lastPayment, branding] =
+  const salespersonId = cleanText(invoice.salespersonId || resolvedCustomer?.salespersonId);
+  const transport = invoice.transportAssignment || {};
+  const [company, bank, ledger, lastPayment, branding, salesperson, transporter, companySalesValue] =
     await Promise.all([
       CompanyProfile.findOne({ tenantKey }).lean(),
       BankAccount.findOne({ tenantKey, status: "ACTIVE", isPrimary: true })
@@ -3710,11 +3679,8 @@ async function invoicePrintContext({
             ? BankAccount.findOne({ tenantKey, status: "ACTIVE" }).lean()
             : null;
         }),
-      customerReceivableBalance({
-        tenantKey,
-        financialYear,
-        customerGlobalId: invoice.customerGlobalId,
-      }).catch(() => null),
+      resolvedCustomer ? buildCustomerReceivableLedger({tenantKey,financialYear,customer:resolvedCustomer})
+        .catch(()=>null) : null,
       financialModels(tenantKey, financialYear)
         .Receipt.findOne({
           tenantKey,
@@ -3729,6 +3695,10 @@ async function invoicePrintContext({
       Branding.findOne({ key: "GLOBAL" })
         .lean()
         .catch(() => null),
+      mongoose.isValidObjectId(salespersonId) ? User.findOne({_id:salespersonId,tenantKey}).select("name").lean() : null,
+      transport.mode === "OUTSIDE" && mongoose.isValidObjectId(transport.transporterId)
+        ? Transporter.findOne({_id:transport.transporterId,tenantKey}).select("name address mobile stations").lean() : null,
+      companySalesTurnover({tenantKey,financialYear}),
     ]);
 
   const readOptional = async (fileId) => {
@@ -3740,8 +3710,8 @@ async function invoicePrintContext({
     }
   };
   const [companyLogo, signature, appLogo] = await Promise.all([
-    readOptional(company?.logoFileId),
-    readOptional(company?.signatureFileId),
+    company?.logoFileId ? invoiceAssetBuffer(company.logoFileId,company) : null,
+    company?.signatureFileId ? invoiceAssetBuffer(company.signatureFileId,company) : null,
     readOptional(branding?.masterLogoFileId),
   ]);
 
@@ -3749,7 +3719,10 @@ async function invoicePrintContext({
     company,
     customer: resolvedCustomer,
     bank,
-    ledgerSigned,
+    ledgerSigned: ledger?.closingSigned ?? null,
+    companySalesValue,
+    salespersonName: cleanText(invoice.salespersonNameSnapshot || salesperson?.name),
+    transporter,
     lastPayment,
     companyLogo,
     signature,
@@ -4332,7 +4305,7 @@ function normalizedPurchaseAdjustments(rows = []) {
     .filter(Boolean);
 }
 
-async function calculatePurchaseInvoice({ auth, body }) {
+export async function calculatePurchaseInvoice({ auth, body }) {
   const tenantKey = auth.tenantKey,
     date = transactionDate(body.date),
     financialYear =
@@ -4356,6 +4329,13 @@ async function calculatePurchaseInvoice({ auth, body }) {
     status: "ACTIVE",
   });
   const pm = new Map(products.map((p) => [String(p._id), p]));
+  const hsnRates=await hsnRecordsForCodes([...products.map(product=>product.hsnCode),...requested.map(row=>row.hsnCode)]);
+  const company = await CompanyProfile.findOne({tenantKey}).select("gstin state").lean();
+  const supplier = body.supplierGlobalId ? await CustomerLink.findOne({tenantKey,globalCustomerId:body.supplierGlobalId}).lean() : null;
+  const supplierGstin = upper(body.supplierGstin || customerGstin(supplier || {}));
+  if (supplierGstin && !/^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(supplierGstin)) throw Object.assign(new Error("Enter a valid supplier GSTIN"),{statusCode:400});
+  const taxTreatment = purchaseTaxTreatment({companyGstin:company?.gstin,companyState:company?.state,supplierGstin,supplierState:supplier?.addresses?.find(row=>row.type==="BILLING")?.state,purchaseType:body.purchaseType});
+  if (body.expectedGstType && body.expectedGstType !== taxTreatment.gstType) throw Object.assign(new Error("Company or supplier state changed. Refresh the invoice before saving."),{statusCode:409});
   let subtotal = 0;
   const items = [];
   for (const row of requested) {
@@ -4367,21 +4347,22 @@ async function calculatePurchaseInvoice({ auth, body }) {
     const qty = Number(row.qty || 0),
       rate = Number(row.rate || 0),
       discountPct = Number(row.discountPct || 0);
-    if (qty <= 0 || rate < 0)
+    if (!Number.isFinite(qty) || !Number.isFinite(rate) || !Number.isFinite(discountPct) || qty <= 0 || rate < 0 || discountPct < 0 || discountPct > 100)
       throw Object.assign(new Error(`Invalid quantity/rate for ${p.name}`), {
         statusCode: 400,
       });
 
-    // IMPORTANT: keep purchase-rate precision until AFTER quantity multiplication.
-    // The Purchase Invoice UI allows Basic Total to drive a 6-decimal unit rate
+    // Keep unit-rate precision until AFTER quantity multiplication.
+    // The Purchase Invoice UI allows Basic Total to drive a fractional unit rate
     // (for example 100 / 3 = 33.333333). Rounding the rate to 2 decimals here
     // changed the saved taxable amount, GST and grand total even though the form
     // displayed the correct amount.
-    const rawEffectiveRate = rate * (1 - discountPct / 100),
-      effectiveRate = Number(rawEffectiveRate.toFixed(6)),
-      taxable = round2(rawEffectiveRate * qty),
-      gstRate = Number(row.gstRate ?? p.gstRate ?? 0),
-      tax = round2((taxable * gstRate) / 100);
+    const hsn=hsnRates.get(row.hsnCode||p.hsnCode);
+    const gstRate = taxTreatment.gstType === "NONE" ? 0 : hsn?.rateHistory?.length ? hsnRateOnDate(hsn,date).gstRate : Number(row.gstRate ?? p.gstRate ?? 0);
+    const { effectiveRate, taxable, tax } = calculateInvoiceLine({ qty, rate, discountPct, gstRate });
+    if (!Number.isFinite(gstRate) || gstRate<0 || gstRate>100) throw Object.assign(new Error(`Invalid GST rate for ${p.name}`),{statusCode:400});
+    if (row.landedRateOverride != null && row.landedRateOverride !== "" && (!Number.isFinite(Number(row.landedRateOverride)) || Number(row.landedRateOverride)<0)) throw Object.assign(new Error(`Invalid landed price for ${p.name}`),{statusCode:400});
+    if (row.warehouseId && !await GenericRecord.exists({_id:row.warehouseId,tenantKey,app:"dms",resource:"warehouses",status:"ACTIVE"})) throw Object.assign(new Error(`Warehouse is not available for ${p.name}`),{statusCode:400});
 
     // On edit, preserve the exact invoice snapshots shown to the user instead of
     // silently replacing them with today's Product master values. New invoices
@@ -4402,6 +4383,9 @@ async function calculatePurchaseInvoice({ auth, body }) {
       sku: cleanText(row.sku || p.sku || ""),
       nameSnapshot: cleanText(row.productName || row.nameSnapshot || p.name || "") || p.name,
       hsnSnapshot: cleanText(row.hsnCode || row.hsnSnapshot || p.hsnCode || ""),
+      warehouseId: cleanText(row.warehouseId ?? p.warehouseId ?? ""),
+      warehouseNameSnapshot: cleanText(row.warehouseName || ""),
+      ...(row.landedRateOverride != null && row.landedRateOverride !== "" ? {landedRateOverride:Math.max(0,Number(row.landedRateOverride))} : {}),
       qty,
       unit: cleanText(row.netUnit || row.unit || p.basicUnit || p.unit || ""),
       packingUnit: cleanText(row.grossUnit || row.packingUnit || p.packingUnit || ""),
@@ -4425,6 +4409,7 @@ async function calculatePurchaseInvoice({ auth, body }) {
   const billTax = billLevelTaxSummary(items, billDiscount, otherCharges);
   const taxableTotal = billTax.taxableTotal,
     taxTotal = billTax.taxTotal;
+  const taxComponents = allocatePurchaseTax(items,billTax,taxTreatment.gstType);
 
   // Allocate the invoice-level Discount + Charges back to each purchase item for
   // stock valuation/average purchase price.  `item.taxable` remains the entered
@@ -4432,34 +4417,14 @@ async function calculatePurchaseInvoice({ auth, body }) {
   // purchase value represented by that product.  The final row receives any
   // paise rounding residual so item net values always add up EXACTLY to the
   // invoice taxableTotal.
-  let allocatedDiscount = 0;
-  let allocatedCharges = 0;
-  let allocatedNetTaxable = 0;
+  const weights = items.map(item => item.taxable);
+  const discounts = allocateMoney(billTax.discount, weights);
+  const charges = allocateMoney(billTax.charges, weights);
   items.forEach((it, index) => {
-    const isLast = index === items.length - 1;
-    const rawTaxable = Math.max(0, Number(it.taxable || 0));
-    const share = billTax.subtotal > 0 ? rawTaxable / billTax.subtotal : 0;
-    const discountShare = isLast
-      ? round2(billTax.discount - allocatedDiscount)
-      : round2(billTax.discount * share);
-    const chargeShare = isLast
-      ? round2(billTax.charges - allocatedCharges)
-      : round2(billTax.charges * share);
-    const netTaxable = isLast
-      ? round2(taxableTotal - allocatedNetTaxable)
-      : round2(Math.max(0, rawTaxable - discountShare + chargeShare));
-    const netRate = Number(it.qty || 0) > 0
-      ? Number((netTaxable / Number(it.qty)).toFixed(6))
-      : 0;
-
-    it.billDiscountShare = discountShare;
-    it.billChargeShare = chargeShare;
-    it.netTaxable = netTaxable;
-    it.netRate = netRate;
-
-    allocatedDiscount = round2(allocatedDiscount + discountShare);
-    allocatedCharges = round2(allocatedCharges + chargeShare);
-    allocatedNetTaxable = round2(allocatedNetTaxable + netTaxable);
+    it.billDiscountShare = discounts[index];
+    it.billChargeShare = charges[index];
+    it.netTaxable = round2(it.taxable - discounts[index] + charges[index]);
+    it.netRate = it.netTaxable / it.qty;
   });
 
   const transportationCost = Math.max(0, Number(body.transportationCost || 0));
@@ -4486,9 +4451,7 @@ async function calculatePurchaseInvoice({ auth, body }) {
       0,
       Number(it.netRate ?? it.effectiveRate ?? it.rate ?? 0),
     );
-    it.landedCostSnapshot = round2(
-      basicPurchasePrice + (basicPurchasePrice * landedExpensePercentageRaw) / 100,
-    );
+    it.landedCostSnapshot = it.landedRateOverride ?? round2(basicPurchasePrice + (basicPurchasePrice * landedExpensePercentageRaw) / 100);
   }
 
   const beforeRound = round2(taxableTotal + taxTotal),
@@ -4498,6 +4461,10 @@ async function calculatePurchaseInvoice({ auth, body }) {
   return {
     tenantKey,
     financialYear,
+    ...taxTreatment,
+    ...taxComponents,
+    supplierGstin,
+    companyGstinSnapshot:upper(company?.gstin),
     items,
     adjustments: normalizedPurchaseAdjustments(body.adjustments),
     subtotal: round2(subtotal),
@@ -4518,7 +4485,7 @@ async function calculatePurchaseInvoice({ auth, body }) {
   };
 }
 
-function assertPurchaseClientTotals(body, calc) {
+function assertInvoiceClientTotals(body, calc, invoiceKind = "Purchase") {
   const checks = [
     ["Basic Total", body.expectedSubtotal, calc.subtotal],
     ["Taxable Value", body.expectedTaxableTotal, calc.taxableTotal],
@@ -4532,14 +4499,14 @@ function assertPurchaseClientTotals(body, calc) {
       shown: round2(Number(expected || 0)),
       calculated: round2(Number(saved || 0)),
     }))
-    .filter((row) => Math.abs(row.shown - row.calculated) > 0.011);
+    .filter((row) => Math.abs(row.shown - row.calculated) > 0.005);
 
   if (mismatches.length) {
     const message = mismatches
       .map((row) => `${row.label}: screen ${row.shown.toFixed(2)} / save ${row.calculated.toFixed(2)}`)
       .join(", ");
     throw Object.assign(
-      new Error(`Purchase Invoice calculation mismatch. Nothing was saved. ${message}`),
+      new Error(`${invoiceKind} Invoice calculation mismatch. Nothing was saved. ${message}`),
       { statusCode: 409, details: { calculationMismatch: mismatches } },
     );
   }
@@ -4572,6 +4539,7 @@ async function applyPurchaseProductChanges({
   tenantKey,
   financialYear,
   invoiceNo,
+  oldInvoiceNo = invoiceNo,
   date,
   oldItems = [],
   newItems = [],
@@ -4659,7 +4627,7 @@ async function applyPurchaseProductChanges({
     const landedCost =
       Number(newRow.qty || 0) > 0
         ? oldLandedWasCurrent || !Number(oldRow.qty || 0)
-          ? Number(newRow.lastLanded || newRow.lastRate || 0)
+          ? Number(newRow.lastLanded ?? newRow.lastRate ?? 0)
           : Number(p.landedCost || 0)
         : oldLandedWasCurrent
           ? nextAvg
@@ -4685,14 +4653,15 @@ async function applyPurchaseProductChanges({
       financialYear,
       date: new Date(),
       productId: String(it.productId),
+      warehouseId: it.warehouseId || "",
       type:
         reason === "DELETE"
           ? "PURCHASE_DELETE_REVERSAL"
           : "PURCHASE_EDIT_REVERSAL",
       qtyIn: 0,
       qtyOut: Number(it.qty || 0),
-      landedCost: Number(it.landedCostSnapshot || it.effectiveRate || 0),
-      referenceId: invoiceNo,
+      landedCost: Number(it.landedCostSnapshot ?? it.effectiveRate ?? 0),
+      referenceId: oldInvoiceNo,
     });
   }
   for (const it of newItems || []) {
@@ -4701,10 +4670,11 @@ async function applyPurchaseProductChanges({
       financialYear,
       date,
       productId: String(it.productId),
+      warehouseId: it.warehouseId || "",
       type: "PURCHASE",
       qtyIn: Number(it.qty || 0),
       qtyOut: 0,
-      landedCost: Number(it.landedCostSnapshot || it.effectiveRate || 0),
+      landedCost: Number(it.landedCostSnapshot ?? it.effectiveRate ?? 0),
       referenceId: invoiceNo,
     });
   }
@@ -4810,7 +4780,7 @@ router.post("/purchase-invoices", async (req, res) => {
       auth: req.auth,
       body: req.body,
     });
-    assertPurchaseClientTotals(req.body, calc);
+    assertInvoiceClientTotals(req.body, calc);
     const invoiceNo = cleanText(req.body.invoiceNo) || makeId("PINV"),
       { PurchaseInvoice } = financialModels(calc.tenantKey, calc.financialYear);
     if (
@@ -4836,8 +4806,10 @@ router.post("/purchase-invoices", async (req, res) => {
       date: calc.date,
       supplierGlobalId: supplierRef,
       supplierNameSnapshot: supplierName,
-      supplierGstinSnapshot: upper(req.body.supplierGstin),
+      supplierGstinSnapshot: calc.supplierGstin,
       purchaseType: upper(req.body.purchaseType || "GST"),
+      gstType:calc.gstType,regionType:calc.regionType,companyGstinSnapshot:calc.companyGstinSnapshot,companyStateCode:calc.companyStateCode,supplierStateCode:calc.supplierStateCode,
+      cgstTotal:calc.cgstTotal,sgstTotal:calc.sgstTotal,igstTotal:calc.igstTotal,
       items: calc.items,
       adjustments: calc.adjustments,
       subtotal: calc.subtotal,
@@ -4912,11 +4884,14 @@ router.put("/purchase-invoices/:id", async (req, res) => {
         `The selected date belongs to FY ${calc.financialYear}. An existing invoice cannot be moved across financial-year databases. Delete/recreate it with the new date.`,
         409,
       );
-    assertPurchaseClientTotals(req.body, calc);
+    assertInvoiceClientTotals(req.body, calc);
+    const invoiceNo = cleanText(req.body.invoiceNo) || existing.invoiceNo;
+    if (invoiceNo !== existing.invoiceNo && await models.PurchaseInvoice.exists({tenantKey:req.auth.tenantKey,financialYear,invoiceNo,_id:{$ne:existing._id}})) return fail(res,"Purchase invoice number already exists",409);
     await applyPurchaseProductChanges({
       tenantKey: req.auth.tenantKey,
       financialYear,
-      invoiceNo: existing.invoiceNo,
+      invoiceNo,
+      oldInvoiceNo:existing.invoiceNo,
       date: calc.date,
       oldItems: existing.items || [],
       newItems: calc.items,
@@ -4928,6 +4903,7 @@ router.put("/purchase-invoices/:id", async (req, res) => {
       transactionId: existing.invoiceNo,
       reason: "Purchase invoice edited",
     });
+    existing.invoiceNo = invoiceNo;
     existing.date = calc.date;
     existing.supplierGlobalId = cleanText(req.body.supplierGlobalId || "");
     const supplierMap = await resolvePartyDisplayMap(req.auth.tenantKey, [
@@ -4938,7 +4914,10 @@ router.put("/purchase-invoices/:id", async (req, res) => {
       cleanText(req.body.supplierName) ||
       existing.supplierNameSnapshot ||
       "Supplier";
-    existing.supplierGstinSnapshot = upper(req.body.supplierGstin);
+    existing.supplierGstinSnapshot = calc.supplierGstin;
+    existing.gstType=calc.gstType;existing.regionType=calc.regionType;existing.companyGstinSnapshot=calc.companyGstinSnapshot;
+    existing.companyStateCode=calc.companyStateCode;existing.supplierStateCode=calc.supplierStateCode;
+    existing.cgstTotal=calc.cgstTotal;existing.sgstTotal=calc.sgstTotal;existing.igstTotal=calc.igstTotal;
     existing.purchaseType = upper(req.body.purchaseType || "GST");
     existing.items = calc.items;
     existing.adjustments = calc.adjustments;
@@ -5783,10 +5762,12 @@ router.post("/bank-transfer", async(req,res)=>{
 // BANK receipt/payment document is a bank-book DISPLAY record, not another post.
 router.post("/contra", async (req, res) => {
   try {
-    if (!isAdminAuth(req.auth) && !(canManualVoucherAction(req.auth,"cash","PAYMENT") && canManualVoucherAction(req.auth,"bank","RECEIPT")))
-      return fail(res,"Both Bank and Cash posting permissions are required for contra",403);
     const direction=upper(req.body.direction);
     if(!["DEPOSIT","WITHDRAWAL"].includes(direction))return fail(res,"Direction must be DEPOSIT or WITHDRAWAL",400);
+    const cashAction=direction==="DEPOSIT"?"PAYMENT":"RECEIPT";
+    const bankAction=direction==="DEPOSIT"?"RECEIPT":"PAYMENT";
+    if (!isAdminAuth(req.auth) && !(canManualVoucherAction(req.auth,"cash",cashAction) && canManualVoucherAction(req.auth,"bank",bankAction)))
+      return fail(res,"Both Bank and Cash posting permissions are required for contra",403);
     const date=parseStrictVoucherDate(req.body.date);
     const financialYear=financialYearFromDate(date);
     const amount=money2(req.body.amount);

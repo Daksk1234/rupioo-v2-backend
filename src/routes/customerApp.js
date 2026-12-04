@@ -1,4 +1,8 @@
+import {PriceDiscountRule} from "../models/index.js";
+import {mobileCompanyTargets} from '../services/companyTargetService.js';
+import {applyVariableDiscountsToOrder} from "../services/variableDiscountService.js";
 import express from "express";
+import {isSalesCustomer} from '../utils/salesCustomer.js';
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import multer from "multer";
@@ -722,6 +726,13 @@ router.post("/memberships/request", async (req, res) => {
   } catch (error) { return fail(res, error.message, error.status || 500); }
 });
 
+router.get('/targets',async(req,res)=>{
+  try{
+    const ctx=await supplierContext(req,res,{activeOnly:true});if(!ctx)return;
+    if(!isSalesCustomer(ctx.link))return ok(res,{items:[],generatedAt:new Date().toISOString(),refreshAfterSeconds:15});
+    return ok(res,await mobileCompanyTargets({tenantKey:ctx.tenantKey,customerGlobalId:ctx.link.globalCustomerId,financialYear:companyFinancialYear(ctx.company),period:String(req.query.period||'SCHEME'),periodKey:String(req.query.periodKey||'')}));
+  }catch(error){return fail(res,error.message,error.statusCode||400);}
+});
 router.get("/home", async (req, res) => {
   try {
     const ctx = await supplierContext(req, res, { activeOnly: false }); if (!ctx) return;
@@ -977,6 +988,8 @@ router.post("/orders", async (req, res) => {
       subtotal += gross; discountTotal += discount; taxTotal += tax; grandTotal += lineTotal;
       items.push({ productId: p.productId, sku: p.sku, nameSnapshot: p.name, hsnSnapshot: p.hsnCode, qty, unit: p.unit, packingUnit: p.packingUnit, qtyInBag: p.qtyInBag, listRate: p.basicRate, rate: p.rate, discountPct: p.discountPct, taxable, gstRateSnapshot: p.gstRate, tax, lineTotal });
     }
+    const slabRules=await PriceDiscountRule.find({tenantKey:ctx.tenantKey,status:"ACTIVE",mode:"VARIABLE",basis:"QUANTITY"}).sort({code:1}).lean();
+    const slabPricing=applyVariableDiscountsToOrder(items,slabRules,{gradeCode:ctx.link.gradeCode||"",date:new Date().toISOString().slice(0,10)});items.splice(0,items.length,...slabPricing.items);discountTotal+=slabPricing.variableDiscountTotal;taxTotal=slabPricing.taxTotal;grandTotal=slabPricing.grandTotal;
     if (!items.length) return fail(res, "Enter quantity for at least one valid product", 400);
     const { SalesOrder, LedgerEntry, OrderEvent, OrderNotification } = financialModels(ctx.tenantKey, financialYear);
     const [ledgerAgg, pendingAgg] = await Promise.all([
@@ -994,7 +1007,7 @@ router.post("/orders", async (req, res) => {
     const reservedRows = await reserveCustomerOrderItems(ctx.tenantKey, items);
     let order;
     try {
-      order = await SalesOrder.create({ tenantKey: ctx.tenantKey, financialYear, orderNo, date: new Date(), customerGlobalId: ctx.link.globalCustomerId, customerNameSnapshot: ctx.link.localName, salespersonId: clean(ctx.link.salespersonId), source: "MANUAL", orderChannel: "CUSTOMER", customerOtpRequired: false, workflowStatus: creditHold ? "CREDIT_HOLD" : "ORDER_PLACED", nextAction: creditHold ? "Credit approval required" : "Send to warehouse", lastWorkflowAt: new Date(), items, subtotal: money(subtotal), discountTotal: money(discountTotal), taxTotal: money(taxTotal), grandTotal: money(grandTotal), remarks: clean(req.body.remarks), status: creditHold ? "CREDIT_HOLD" : "SUBMITTED", reservation: { status: "RESERVED", reservedAt: new Date(), releasedAt: null, releasedReason: "" }, creditControl: { creditLimit, receivableBeforeOrder, pendingOrderExposure, availableBeforeOrder: creditLimit > 0 ? money(Math.max(0, creditLimit - Math.max(0, receivableBeforeOrder) - pendingOrderExposure)) : 0, orderAmount: money(grandTotal), projectedExposure, exceededBy, holdReason: creditHold ? `Credit limit exceeded by ₹${exceededBy.toLocaleString("en-IN")}` : "", checkedAt: new Date() }, createdBy: req.customerAuth.globalCustomerId, createdByNameSnapshot: ctx.link.localName });
+      order = await SalesOrder.create({ tenantKey: ctx.tenantKey, financialYear, orderNo, date: new Date(), customerGlobalId: ctx.link.globalCustomerId, customerNameSnapshot: ctx.link.localName, salespersonId: clean(ctx.link.salespersonId), source: "MANUAL", orderChannel: "CUSTOMER", customerOtpRequired: false, workflowStatus: creditHold ? "CREDIT_HOLD" : "ORDER_PLACED", nextAction: creditHold ? "Credit approval required" : "Send to warehouse", lastWorkflowAt: new Date(), items, subtotal: money(subtotal), discountTotal: money(discountTotal), variableDiscountTotal:slabPricing.variableDiscountTotal,appliedVariableDiscounts:slabPricing.appliedVariableDiscounts,taxTotal: money(taxTotal), grandTotal: money(grandTotal), remarks: clean(req.body.remarks), status: creditHold ? "CREDIT_HOLD" : "SUBMITTED", reservation: { status: "RESERVED", reservedAt: new Date(), releasedAt: null, releasedReason: "" }, creditControl: { creditLimit, receivableBeforeOrder, pendingOrderExposure, availableBeforeOrder: creditLimit > 0 ? money(Math.max(0, creditLimit - Math.max(0, receivableBeforeOrder) - pendingOrderExposure)) : 0, orderAmount: money(grandTotal), projectedExposure, exceededBy, holdReason: creditHold ? `Credit limit exceeded by ₹${exceededBy.toLocaleString("en-IN")}` : "", checkedAt: new Date() }, createdBy: req.customerAuth.globalCustomerId, createdByNameSnapshot: ctx.link.localName });
     } catch (error) {
       await releaseCustomerReservationRows(ctx.tenantKey, reservedRows);
       throw error;

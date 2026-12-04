@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 const read = (p) => readFileSync(new URL(p, import.meta.url), 'utf8');
 
-test('bank router computes signed opening from bank-book CR/DR and supports running-balance rebuild', () => {
+test('bank router converts company-bank openings and supports running-balance rebuild', () => {
   const s = read('../src/routes/banks.js');
-  assert.match(s, /return bankStatementOpening\(opening\)/);
+  assert.match(s, /return bankAccountOpening\(opening\)/);
   assert.match(s, /router\.post\("\/transactions\/rebuild-running"/);
   assert.match(s, /bankStatementNext\(running,movement\.debit,movement\.credit\)/);
 });

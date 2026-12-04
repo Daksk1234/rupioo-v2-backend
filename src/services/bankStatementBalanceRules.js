@@ -8,6 +8,17 @@ export const bankStatementOpening = ({ amount = 0, type = 'CR' } = {}) => {
   const value = Math.abs(Number(amount) || 0);
   return String(type).toUpperCase() === 'DR' ? -value : value;
 };
+
+/**
+ * Bank Accounts stores company-ledger openings: DR is funds held at the bank,
+ * CR is an overdraft. Only legacy openings imported FROM a statement use the
+ * bank's opposite DR/CR labels. Convert once before applying bank movements.
+ */
+export const bankAccountOpening = ({ amount = 0, type = 'DR', source = 'MANUAL' } = {}) => {
+  if (String(source).toUpperCase() === 'STATEMENT') return bankStatementOpening({ amount, type });
+  const value = Math.abs(Number(amount) || 0);
+  return String(type).toUpperCase() === 'CR' ? -value : value;
+};
 export const bankStatementNext = (previous, debit = 0, credit = 0) =>
   Math.round((Number(previous || 0) - Number(debit || 0) + Number(credit || 0) + Number.EPSILON) * 100) / 100;
 export const bankStatementSide = value => Number(value || 0) < 0 ? 'Dr' : 'Cr';

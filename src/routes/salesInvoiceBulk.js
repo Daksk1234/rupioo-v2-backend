@@ -25,8 +25,6 @@ const SALES_BULK_FIELDS = [
   { key: "qty", label: "QNTY", aliases: ["QTY", "QUANTITY"], type: "number", required: true },
   { key: "basicSalePrice", label: "BASIC SALE PRICE", aliases: ["BASIC PRICE", "BASIC RATE", "SALE BASIC RATE"], type: "number", required: true },
   { key: "invoiceTotal", label: "INVOICE TOTAL", aliases: ["GRAND TOTAL", "INVOICE VALUE", "BILL TOTAL"], type: "number", required: true },
-  { key: "discountPct", label: "DISCOUNT %", aliases: ["DISC %", "ITEM DISCOUNT %", "LINE DISCOUNT %"], type: "number" },
-  { key: "billDiscount", label: "BILL DISCOUNT", aliases: ["BILL DISCOUNT AMOUNT", "DISCOUNT AMOUNT"], type: "number" },
   { key: "otherCharges", label: "OTHER CHARGES", aliases: ["CHARGES", "FREIGHT", "FREIGHT / OTHER CHARGES"], type: "number" },
   { key: "warehouse", label: "WAREHOUSE", aliases: ["WARE HOUSE", "WAREHOUSE NAME"] },
   { key: "remarks", label: "REMARKS", aliases: ["NARRATION"] },
@@ -190,12 +188,12 @@ function salesBulkTemplateBuffer() {
   const wb = XLSX.utils.book_new();
   const headers = SALES_BULK_FIELDS.map((f) => f.label);
   const ws = XLSX.utils.aoa_to_sheet([headers]);
-  ws["!cols"] = [18, 28, 14, 18, 34, 12, 18, 18, 14, 16, 16, 24, 30].map((wch) => ({ wch }));
+  ws["!cols"] = [18, 28, 14, 18, 34, 12, 18, 18, 16, 24, 30].map((wch) => ({ wch }));
   XLSX.utils.book_append_sheet(wb, ws, "SALES INVOICE BULK");
   const example = XLSX.utils.aoa_to_sheet([
     headers,
-    ["18ABCDE1234F1Z5", "ABC CUSTOMER", "20-09-2026", "SI-1001", "EXACT PRODUCT NAME FROM V2 - 18% GST EXAMPLE", 10, 100, 2360, 0, 0, 0, "", ""],
-    ["", "", "", "", "SECOND PRODUCT OF SAME INVOICE - 18% GST EXAMPLE", 5, 200, "", 0, "", "", "", ""],
+    ["18ABCDE1234F1Z5", "ABC CUSTOMER", "20-09-2026", "SI-1001", "EXACT PRODUCT NAME FROM V2 - 18% GST EXAMPLE", 10, 100, 2360, 0, "", ""],
+    ["", "", "", "", "SECOND PRODUCT OF SAME INVOICE - 18% GST EXAMPLE", 5, 200, "", "", "", ""],
   ]);
   example["!cols"] = ws["!cols"];
   XLSX.utils.book_append_sheet(wb, example, "EXAMPLE");
@@ -208,7 +206,7 @@ function salesBulkTemplateBuffer() {
     ["MULTI PRODUCT INVOICE", "KEEP PRODUCT LINES TOGETHER. GST NO, DATE, INVOICE NO AND INVOICE TOTAL MAY BE LEFT BLANK ON FOLLOWING LINES TO CARRY FORWARD THE PREVIOUS VALUE."],
     ["PRICE", "BASIC SALE PRICE IS BEFORE GST. GST RATE IS TAKEN FROM PRODUCT MASTER. NORMAL V2 TAX/ROUND-OFF CALCULATION IS USED."],
     ["TALLY", "SYSTEM CALCULATED GRAND TOTAL MUST MATCH INVOICE TOTAL WITHIN THE SELECTED TOLERANCE BEFORE POSTING."],
-    ["OPTIONAL", "DISCOUNT %, BILL DISCOUNT, OTHER CHARGES, WAREHOUSE, REMARKS."],
+    ["OPTIONAL", "OTHER CHARGES, WAREHOUSE, REMARKS."],
     ["SAFETY", "DUPLICATE INVOICE NUMBERS, STOCK SHORTAGE, PRICE BELOW PURCHASE COST, CREDIT LIMIT AND MASTER MISMATCHES ARE BLOCKED/FLAGGED IN PREVIEW."],
   ]);
   instructions["!cols"] = [{ wch: 24 }, { wch: 110 }];
@@ -223,7 +221,7 @@ function normalizeBulkRows(rows) {
   if (missing.length) return { groups: [], errors: [{ row: 1, error: `MISSING COLUMN(S): ${missing.join(", ")}` }] };
   const groups = new Map();
   const errors = [];
-  const carry = { gstin: "", partyName: "", date: "", invoiceNo: "", invoiceTotal: "", billDiscount: "", otherCharges: "", warehouse: "", remarks: "" };
+  const carry = { gstin: "", partyName: "", date: "", invoiceNo: "", invoiceTotal: "", otherCharges: "", warehouse: "", remarks: "" };
   for (let i = 0; i < rows.length; i += 1) {
     const raw = rows[i];
     const rowNo = i + 2;
@@ -247,7 +245,6 @@ function normalizeBulkRows(rows) {
     );
     if (startsNewInvoice) {
       carry.invoiceTotal = "";
-      carry.billDiscount = "";
       carry.otherCharges = "";
       carry.warehouse = "";
       carry.remarks = "";
@@ -276,21 +273,17 @@ function normalizeBulkRows(rows) {
     const dateKey = date.toISOString().slice(0, 10);
     const partyGroupKey = alphaKey(partyName) || gstin || "CASH";
     const key = `${partyGroupKey}|${invoiceNo}|${dateKey}`;
-    if (!groups.has(key)) groups.set(key, { key, gstin, partyName, invoiceNo, date, expectedTotal: invoiceTotal, billDiscount: moneyNumber(carry.billDiscount), otherCharges: moneyNumber(carry.otherCharges), warehouseInput: cleanText(carry.warehouse), remarks, rows: [], rowNumbers: [] });
+    if (!groups.has(key)) groups.set(key, { key, gstin, partyName, invoiceNo, date, expectedTotal: invoiceTotal, otherCharges: moneyNumber(carry.otherCharges), warehouseInput: cleanText(carry.warehouse), remarks, rows: [], rowNumbers: [] });
     const group = groups.get(key);
     if (!group.partyName && partyName) group.partyName = partyName;
     if (!group.gstin && gstin) group.gstin = gstin;
     if (Math.abs(Number(group.expectedTotal || 0) - invoiceTotal) > 0.009) errors.push({ row: rowNo, error: `INCONSISTENT INVOICE TOTAL FOR ${invoiceNo}: ${group.expectedTotal} VS ${invoiceTotal}` });
-    const billDiscountText = cleanText(columns.billDiscount ? raw[columns.billDiscount] : "");
     const otherChargesText = cleanText(columns.otherCharges ? raw[columns.otherCharges] : "");
-    const lineBillDiscount = billDiscountText ? moneyNumber(billDiscountText) : undefined;
     const lineOtherCharges = otherChargesText ? moneyNumber(otherChargesText) : undefined;
     const lineWarehouse = cleanText(valueFor(raw, columns.warehouse));
-    if (lineBillDiscount !== undefined && Math.abs(Number(group.billDiscount || 0) - Number(lineBillDiscount || 0)) > 0.009) errors.push({ row: rowNo, error: `INCONSISTENT BILL DISCOUNT FOR ${invoiceNo}` });
     if (lineOtherCharges !== undefined && Math.abs(Number(group.otherCharges || 0) - Number(lineOtherCharges || 0)) > 0.009) errors.push({ row: rowNo, error: `INCONSISTENT OTHER CHARGES FOR ${invoiceNo}` });
     if (lineWarehouse && group.warehouseInput && bulkKey(lineWarehouse) !== bulkKey(group.warehouseInput)) errors.push({ row: rowNo, error: `MULTIPLE WAREHOUSES FOUND INSIDE INVOICE ${invoiceNo}` });
-    const discountPct = Number(valueFor(raw, columns.discountPct, "number") || 0);
-    group.rows.push({ rowNo, productName: upper(productName), qty: Number(rawQty), basicSalePrice: Number(rawPrice), discountPct });
+    group.rows.push({ rowNo, productName: upper(productName), qty: Number(rawQty), basicSalePrice: Number(rawPrice) });
     group.rowNumbers.push(rowNo);
   }
   return { groups: Array.from(groups.values()), errors };
@@ -394,7 +387,6 @@ async function buildSalesBulkPreview({ auth, fileBuffer, defaultWarehouseId = ""
       date: group.date.toISOString().slice(0, 10),
       financialYear: financialYearFromDate(group.date),
       expectedTotal: round2(group.expectedTotal),
-      billDiscount: round2(group.billDiscount),
       otherCharges: round2(group.otherCharges),
       warehouseInput: group.warehouseInput || "",
       remarks: group.remarks || "",
@@ -469,7 +461,6 @@ async function buildSalesBulkPreview({ auth, fileBuffer, defaultWarehouseId = ""
         qty: line.qty,
         basicRate: line.basicSalePrice,
         saleRate: round2(line.basicSalePrice * (1 + gstRate / 100)),
-        discountPct: line.discountPct,
         gstRate,
       });
       itemPreview.push({
@@ -497,7 +488,6 @@ async function buildSalesBulkPreview({ auth, fileBuffer, defaultWarehouseId = ""
             invoiceNo: group.invoiceNo,
             customerGlobalId: customer.globalCustomerId,
             warehouseId: String(whResult.warehouse._id),
-            billDiscount: group.billDiscount,
             otherCharges: group.otherCharges,
             remarks: group.remarks,
             items,
@@ -538,7 +528,6 @@ async function buildSalesBulkPreview({ auth, fileBuffer, defaultWarehouseId = ""
       taxableTotal: calc ? round2(calc.taxableTotal) : 0,
       taxTotal: calc ? round2(calc.taxTotal) : 0,
       roundOff: calc ? round2(calc.roundOff) : 0,
-      billDiscount: round2(group.billDiscount),
       otherCharges: round2(group.otherCharges),
       warehouseInput: group.warehouseInput || "",
       remarks: group.remarks || "",
@@ -554,7 +543,6 @@ async function buildSalesBulkPreview({ auth, fileBuffer, defaultWarehouseId = ""
         invoiceNo: group.invoiceNo,
         customerGlobalId: customer.globalCustomerId,
         warehouseId: String(whResult.warehouse._id),
-        billDiscount: group.billDiscount,
         otherCharges: group.otherCharges,
         remarks: group.remarks,
         items,
@@ -597,7 +585,7 @@ async function postBulkDirectSalesInvoice({ auth, body }) {
   let invoice = null;
   const moved = [];
   try {
-    invoice = await SalesInvoice.create({ tenantKey: calc.tenantKey, financialYear: calc.financialYear, invoiceNo, date: calc.date, customerGlobalId: calc.customer.globalCustomerId, customerNameSnapshot: calc.customer.localName || calc.customer.displayIdentifier || "CUSTOMER", gstinSnapshot: calc.customer.displayIdentifier?.length === 15 ? calc.customer.displayIdentifier : "", addressSnapshot: calc.customerAddress?.address || "", items: calc.items, subtotal: calc.lineSubtotal, billDiscount: Number(body.billDiscount || 0), otherCharges: Number(body.otherCharges || 0), taxableTotal: calc.taxableTotal, taxTotal: calc.taxTotal, roundOff: calc.roundOff, grandTotal: calc.grandTotal, grossProfit: calc.grossProfit, grossMarginPct: calc.taxableTotal ? calc.grossProfit / calc.taxableTotal * 100 : 0, billingMode: "DIRECT", sourceOrderId: "", orderNo: body.orderNo || "", arn: body.arn || "", noOfPackages: Number(body.noOfPackages || 0), deliveryBoy: body.deliveryBoy || "", gstType: calc.gstType, remarks: upper(body.remarks || "BULK XLS IMPORT"), eInvoice: normalizedEInvoice(body), transportAssignment: calc.transportAssignment, branchId: body.branchId || auth.branch || "", warehouseId: calc.warehouseId, warehouseNameSnapshot: calc.warehouse.title || calc.warehouse.reference || "", assignedTo: body.assignedTo || "", workflowStatus: "POSTED", status: "POSTED", createdBy: auth.sub, createdByNameSnapshot: auth.name || "" });
+    invoice = await SalesInvoice.create({ tenantKey: calc.tenantKey, financialYear: calc.financialYear, invoiceNo, date: calc.date, customerGlobalId: calc.customer.globalCustomerId, customerNameSnapshot: calc.customer.localName || calc.customer.displayIdentifier || "CUSTOMER", gstinSnapshot: calc.customer.displayIdentifier?.length === 15 ? calc.customer.displayIdentifier : "", addressSnapshot: calc.customerAddress?.address || "", items: calc.items, subtotal: calc.lineSubtotal, billDiscount: 0, otherCharges: Number(body.otherCharges || 0), taxableTotal: calc.taxableTotal, taxTotal: calc.taxTotal, roundOff: calc.roundOff, grandTotal: calc.grandTotal, grossProfit: calc.grossProfit, grossMarginPct: calc.taxableTotal ? calc.grossProfit / calc.taxableTotal * 100 : 0, billingMode: "DIRECT", sourceOrderId: "", orderNo: body.orderNo || "", arn: body.arn || "", noOfPackages: Number(body.noOfPackages || 0), deliveryBoy: body.deliveryBoy || "", gstType: calc.gstType, remarks: upper(body.remarks || "BULK XLS IMPORT"), eInvoice: normalizedEInvoice(body), transportAssignment: calc.transportAssignment, branchId: body.branchId || auth.branch || "", warehouseId: calc.warehouseId, warehouseNameSnapshot: calc.warehouse.title || calc.warehouse.reference || "", assignedTo: body.assignedTo || "", workflowStatus: "POSTED", status: "POSTED", createdBy: auth.sub, createdByNameSnapshot: auth.name || "" });
     for (const it of calc.items) {
       await Product.updateOne({ _id: it.productId, tenantKey: calc.tenantKey }, { $inc: { currentStock: -it.qty } });
       moved.push({ productId: it.productId, qty: Number(it.qty || 0) });

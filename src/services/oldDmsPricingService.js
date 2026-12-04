@@ -1,4 +1,6 @@
+import {calculateProtectedPrice,minimumBasicSalePrice,PROTECTED_PRICING_STYLE,PRICING_CALCULATION_METHOD,highestActiveGrade} from "./protectedPriceSetup.js";
 import { calculateDynamicPrice } from "./dynamicPriceEngine.js";
+import {commonPricingContext,commonProductPrice} from "./commonPricingDiscounts.js";
 import { CustomerGrade, PriceDiscountRule, Product } from "../models/index.js";
 import { financialModels } from "./accountingService.js";
 
@@ -11,7 +13,7 @@ export function mrpBasicExcludingGst(mrp = 0, gstRate = 0) {
   return round2(gross / (1 + gst / 100));
 }
 
-export function gradeBasicFromMrp(mrp = 0, gstRate = 0, gradeDiscountPct = 0) {
+export function gradeBasicFromMrp(mrp = 0, gstRate = 0, gradeDiscountPct = 0,calculationMethod="") {
   const gross = Math.max(0, Number(mrp || 0));
   const gst = Math.max(0, Number(gstRate || 0));
   const discount = Math.min(100, Math.max(0, Number(gradeDiscountPct || 0)));
@@ -19,7 +21,7 @@ export function gradeBasicFromMrp(mrp = 0, gstRate = 0, gradeDiscountPct = 0) {
   // Calculate from the unrounded ex-GST MRP and round only the final customer
   // basic rate. This keeps the grade percentage mathematically exact.
   const exGstMrp = gross / (1 + gst / 100);
-  return round2(exGstMrp * (1 - discount / 100));
+  return round2(calculationMethod===PRICING_CALCULATION_METHOD?exGstMrp/(1+discount/100):exGstMrp*(1-discount/100));
 }
 
 export function gradeSaleIncludingGstFromMrp(mrp = 0, gradeDiscountPct = 0) {
@@ -75,11 +77,11 @@ export function priceFromOldDmsLogic(product = {}, maxDiscount = 0, options = {}
   // targetSaleRate / (1 - highestGrade%).  The previous +grade% loading did
   // not reverse correctly (for example +15% followed by -15% leaves 97.75%).
   const gradeFactor = Math.max(0.000001, 1 - gradeDiscountPct / 100);
-  const taxableMrpBase = round2(saleRate / gradeFactor);
-  const gradeLoading = round2(taxableMrpBase - saleRate);
   const gstRate = Number(product.gstRate || 0);
-  const tax = round2((taxableMrpBase * gstRate) / 100);
-  const mrp = round2(taxableMrpBase + tax);
+  const mrp = round2(saleRate / gradeFactor * (1 + gstRate / 100));
+  const taxableMrpBase = mrp / (1 + gstRate / 100);
+  const gradeLoading = round2(taxableMrpBase - saleRate);
+  const tax = round2(mrp * gstRate / (100 + gstRate));
 
   return {
     purchaseRate: purchaseRateOf(product),
@@ -168,13 +170,20 @@ export async function recalculateAllProductsForGrades(tenantKey) {
     PriceDiscountRule.find({tenantKey,status:"ACTIVE"}).lean(),
   ]);
   if (!products.length) return { updated: 0, maxDiscount };
+  const common=await commonPricingContext(tenantKey,{grades,rules,defaults:false});
 
   const ops = products.map((product) => {
+    if(common){
+      const effective=commonProductPrice(product,common,{anchorBasic:true});
+      return {updateOne:{filter:{_id:product._id,tenantKey},update:{$set:{mrp:effective.mrp,priceListSettings:effective.priceListSettings,...(effective.commonPrice?{salePrice:effective.commonPrice.salePrice,profitPercentage:effective.commonPrice.profitPct}:{}),maxGradeDiscountPct:maxDiscount}}}};
+    }
     const config=product.priceListSettings;
     if(config?.enabled){
-      const grade=grades.find(g=>String(g.code)===String(config.targetGradeCode))||grades.reduce((best,g)=>!best||g.discountPct>best.discountPct?g:best,null);
-      const calculated=calculateDynamicPrice({mode:config.mode,salePrice:config.salePrice,mrp:config.mrp,gstRate:product.gstRate,gradePct:grade?.discountPct||0,rules,overrides:config.discountOverrides||{},pricingStyle:config.pricingStyle||"LEGACY"});
-      return {updateOne:{filter:{_id:product._id,tenantKey},update:{$set:{mrp:calculated.mrp,salePrice:calculated.salePrice,"priceListSettings.mrp":calculated.mrp,"priceListSettings.salePrice":calculated.salePrice,maxGradeDiscountPct:maxDiscount}}}};
+      const grade=highestActiveGrade(grades);
+      const calculated=config.pricingStyle===PROTECTED_PRICING_STYLE
+        ? calculateProtectedPrice({salePrice:Math.max(config.salePrice,minimumBasicSalePrice(Number(product.landedCost)||0,product.minimumProfitPct||3)),landedCost:Number(product.landedCost)||0,gstRate:product.gstRate,reserves:config.discountReserves,gradePct:Number(grade?.discountPct)||0,minimumProfitPct:product.minimumProfitPct||3})
+        : calculateDynamicPrice({mode:config.mode,salePrice:config.salePrice,mrp:config.mrp,gstRate:product.gstRate,gradePct:grade?.discountPct||0,rules,overrides:config.discountOverrides||{},pricingStyle:"LEGACY"});
+      return {updateOne:{filter:{_id:product._id,tenantKey},update:{$set:{mrp:calculated.mrp,salePrice:calculated.salePrice,"priceListSettings.mrp":calculated.mrp,"priceListSettings.salePrice":calculated.salePrice,"priceListSettings.targetGradeCode":grade?.code||"",...(config.pricingStyle===PROTECTED_PRICING_STYLE?{"priceListSettings.minimumSalePrice":calculated.salePrice,"priceListSettings.discountReserves":calculated.regularReserves,"priceListSettings.gradeDiscountPct":calculated.gradeDiscountPct,"priceListSettings.calculationMethod":PRICING_CALCULATION_METHOD,"priceListSettings.landedCostSnapshot":calculated.landedCost,"priceListSettings.landedCostSource":calculated.landedCostSource}:{}),maxGradeDiscountPct:maxDiscount}}}};
     }
     const cost = costBaseOf(product);
     const minimumProfit = Math.max(3, Number(product.minimumProfitPct || 3));

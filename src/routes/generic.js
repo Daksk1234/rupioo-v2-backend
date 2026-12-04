@@ -15,6 +15,12 @@ router.use("/:module", (req, res, next) => {
   return fail(res, `${req.params.module} is not enabled for this user`, 403);
 });
 
+// Verification records can only be changed through the audited workflow routes.
+router.use('/:module/:resource',(req,res,next)=>{
+  if(['invoice-discount-payments','invoice-promotion-rewards'].includes(req.params.resource))return fail(res,'Use the invoice discount payment workflow',403);
+  next();
+});
+
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 30 * 1024 * 1024 } });
 const valid = (v) => /^[a-z0-9-]+$/i.test(String(v || ""));
 const baseFilter = (req) => ({ tenantKey: req.auth.tenantKey, app: req.params.module, resource: req.params.resource });

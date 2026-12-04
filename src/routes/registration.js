@@ -23,7 +23,7 @@ import {
   MASTER_TEMPLATE_TENANT,
 } from "../config/defaultRoleTemplates.js";
 import { sanitizePermissionCodes } from "../config/permissionCatalogue.js";
-import { searchTaxpayer } from "../services/gstService.js";
+import { lookupCustomerGst } from "../services/customerGstLookupService.js";
 import { getIfscMaster, ifscSnapshot, formatIfscContact } from "../services/ifscMasterService.js";
 import { addBillingPeriod } from "../utils/subscription.js";
 import { ensureSystemCashAccount } from "../services/systemCashAccountService.js";
@@ -107,11 +107,18 @@ router.get("/plans", async (_req, res) => {
 
 router.get("/gst/search", async (req, res, next) => {
   try {
-    const taxpayer = await searchTaxpayer(req.query.gstin);
+    const taxpayer = await lookupCustomerGst(req.query.gstin, {refresh:true});
     return ok(res, taxpayer, "GST taxpayer found");
   } catch (error) {
     return next(error);
   }
+});
+
+router.post("/gst/fetch", async (req, res, next) => {
+  try {
+    const taxpayer = await lookupCustomerGst(req.body?.gstin, {refresh:true});
+    return ok(res, taxpayer, "GST details fetched and saved to the Global Customer Registry");
+  } catch (error) {return next(error);}
 });
 
 router.get("/pincode", async (req, res) => {

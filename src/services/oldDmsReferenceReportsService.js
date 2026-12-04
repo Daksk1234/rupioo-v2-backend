@@ -12,6 +12,8 @@ import {
 } from "../models/index.js";
 import { PurchaseOrder as PurchaseOrderAi } from "../models/purchaseAiModels.js";
 import { buildClosingStockRows } from "./closingStockService.js";
+import {targetHierarchy,targetMonthKey} from './targetPlanning.js';
+import {activityPromotionRules} from './promotionalActivityService.js';
 
 const N = (v) => Number.isFinite(Number(v)) ? Number(v) : 0;
 const R = (v) => Math.round((N(v) + Number.EPSILON) * 100) / 100;
@@ -200,8 +202,8 @@ async function gstReport(kind, args, period, name) {
 async function targetRows({ tenantKey, financialYear, period, f }) {
   const months = periodMonths(period.from, period.to);
   const [targets, sales, receipts, visits, products, customers, users] = await Promise.all([
-    read(Target, { tenantKey, financialYear }, { level: 1, entityId: 1 }),
-    read(f.SalesInvoice, { tenantKey, financialYear, status: { $in: ["POSTED", "COMPLETED"] }, date: period.cutoff }, { date: 1 }),
+    read(Target, { tenantKey, financialYear, status:{$ne:'CANCELLED'},source:{$ne:'COMPANY_HIERARCHY_V2'} }, { level: 1, entityId: 1 }),
+    read(f.SalesInvoice, { tenantKey, financialYear, status:'POSTED',invoiceType:{$ne:'PERFORMA'}, date: period.cutoff }, { date: 1 }),
     read(f.Receipt, { tenantKey, financialYear, status: "POSTED", date: period.cutoff }, { date: 1 }),
     read(CustomerVisit, { tenantKey, financialYear, status: "COMPLETED", startedAt: period.cutoff }, { startedAt: 1 }),
     read(Product, { tenantKey }, { name: 1 }),
@@ -211,11 +213,13 @@ async function targetRows({ tenantKey, financialYear, period, f }) {
   const productMap = new Map(products.map((p) => [T(p._id), p]));
   const customerMap = new Map(customers.map((c) => [T(c.globalCustomerId), c]));
   const userMap = new Map(users.map((u) => [T(u._id), u]));
+  const hierarchy=new Map(targetHierarchy(customers,users).map(group=>[`${group.level}:${group.entityId}`,group.customerIds]));
+  const teamCustomer=(target,customerId)=> (hierarchy.get(`${target.level}:${target.entityId}`)||target.customerIds||[]).includes(T(customerId));
   const customerCreated = customers.filter((c) => inRange(c.createdAt, period.from, period.to));
   const targetForPeriod = (target, field) => {
     if (period.from === `${String(financialYear).slice(0, 4)}-04-01` && period.to === `${Number(String(financialYear).slice(0, 4)) + 1}-03-31`) return N(target?.annual?.[field]);
     const monthly = Array.isArray(target.monthly) ? target.monthly : [];
-    const matches = monthly.filter((m) => months.has(normalizeMonth(m.month)) || [...months].some((x) => normalizeMonth(x).startsWith(normalizeMonth(m.month)) || normalizeMonth(m.month).startsWith(normalizeMonth(x).slice(0, 3))));
+    const matches = monthly.filter((m) => {const key=targetMonthKey(m.month,financialYear);return key?key>=period.from.slice(0,7)&&key<=period.to.slice(0,7):months.has(normalizeMonth(m.month));});
     return R(matches.reduce((s, m) => s + N(m?.[field]), 0));
   };
   const entityName = (target) => {
@@ -229,7 +233,7 @@ async function targetRows({ tenantKey, financialYear, period, f }) {
   const invoiceBelongs = (inv, target) => {
     const id = T(target.entityId);
     if (target.level === "COMPANY") return true;
-    if (["USER", "MANAGER"].includes(target.level)) return T(inv.assignedTo) === id;
+    if (["USER", "MANAGER"].includes(target.level)) return teamCustomer(target,inv.customerGlobalId)||T(inv.assignedTo)===id;
     if (target.level === "CUSTOMER") return T(inv.customerGlobalId) === id;
     if (target.level === "TERRITORY") return T(customerMap.get(T(inv.customerGlobalId))?.territoryId) === id;
     if (target.level === "PRODUCT") return (inv.items || []).some((it) => T(it.productId) === id);
@@ -239,7 +243,7 @@ async function targetRows({ tenantKey, financialYear, period, f }) {
   const receiptBelongs = (rec, target) => {
     const id = T(target.entityId);
     if (target.level === "COMPANY") return true;
-    if (["USER", "MANAGER"].includes(target.level)) return T(rec.collectedBySalespersonId || rec.createdBy) === id;
+    if (["USER", "MANAGER"].includes(target.level)) return teamCustomer(target,rec.customerGlobalId)||T(rec.collectedBySalespersonId||rec.createdBy)===id;
     if (target.level === "CUSTOMER") return T(rec.customerGlobalId) === id;
     if (target.level === "TERRITORY") return T(customerMap.get(T(rec.customerGlobalId))?.territoryId) === id;
     return false;
@@ -247,7 +251,7 @@ async function targetRows({ tenantKey, financialYear, period, f }) {
   const visitBelongs = (visit, target) => {
     const id = T(target.entityId);
     if (target.level === "COMPANY") return true;
-    if (["USER", "MANAGER"].includes(target.level)) return T(visit.salespersonId) === id;
+    if (["USER", "MANAGER"].includes(target.level)) return teamCustomer(target,visit.customerGlobalId)||T(visit.salespersonId)===id;
     if (target.level === "CUSTOMER") return T(visit.customerGlobalId) === id;
     if (target.level === "TERRITORY") return T(customerMap.get(T(visit.customerGlobalId))?.territoryId) === id;
     return false;
@@ -255,14 +259,14 @@ async function targetRows({ tenantKey, financialYear, period, f }) {
   const newCustomerBelongs = (c, target) => {
     const id = T(target.entityId);
     if (target.level === "COMPANY") return true;
-    if (["USER", "MANAGER"].includes(target.level)) return T(c.salespersonId) === id;
+    if (["USER", "MANAGER"].includes(target.level)) return teamCustomer(target,c.globalCustomerId)||T(c.salespersonId)===id;
     if (target.level === "TERRITORY") return T(c.territoryId) === id;
     if (target.level === "CUSTOMER") return T(c.globalCustomerId) === id;
     return false;
   };
   return targets.map((target) => {
     const matchedSales = sales.filter((x) => invoiceBelongs(x, target));
-    const actualSales = R(matchedSales.reduce((s, x) => s + N(x.taxableTotal ?? x.subtotal), 0));
+    const actualSales = R(matchedSales.reduce((s, x) => s + N(x.subtotal), 0));
     const actualGrossProfit = R(matchedSales.reduce((s, x) => s + N(x.grossProfit), 0));
     const actualCollection = R(receipts.filter((x) => receiptBelongs(x, target)).reduce((s, x) => s + N(x.amount), 0));
     const actualVisits = visits.filter((x) => visitBelongs(x, target)).length;
@@ -496,9 +500,12 @@ async function generalReport(kind, { name, tenantKey, financialYear, period, f }
     return reportEnvelope({ name, financialYear, period, rows, summary: { products: rows.length, stockQty: R(rows.reduce((s, x) => s + N(x.currentStock), 0)), stockValue: R(rows.reduce((s, x) => s + N(x.currentStock) * N(x.landedCost), 0)) }, source: "V2 Product master", note: "Current product/price/stock master report." });
   }
   if (kind === "promotion") {
-    const docs = await read(GenericRecord, { tenantKey, $and: [{ $or: [{ resource: /promot|campaign|coupon|discount/i }, { app: /promot|marketing/i }] }, { $or: [{ date: period.cutoff }, { date: null, createdAt: period.cutoff }] }] }, { date: -1, createdAt: -1 });
-    const rows = docs.map((x) => ({ date: x.date || x.createdAt, reference: x.reference || "", title: x.title, type: x.resource, status: x.status, amount: R(x.amount), quantity: R(x.quantity), assignedTo: x.assignedTo || "", notes: x.notes || "", ...(x.data || {}) }));
-    return reportEnvelope({ name, financialYear, period, rows, summary: { activities: rows.length, amount: R(rows.reduce((s, x) => s + N(x.amount), 0)) }, source: "V2 GenericRecord promotion/campaign records", note: "Uses V2 promotion/campaign records where available." });
+    const {activities,rules}=await activityPromotionRules(tenantKey);
+    const rows=rules.filter(rule=>rule.promotion?.activity?.FromDate<=period.to&&rule.promotion?.activity?.ToDate>=period.from).map(rule=>{
+      const activity=activities.find(row=>T(row._id)===rule.activityId),promotion=rule.promotion;
+      return {reference:rule.code,title:rule.name,activity:promotion.activity.ActivityName,activityType:activity?.data?.ActivityType||'',fromDate:promotion.activity.FromDate,toDate:promotion.activity.ToDate,status:rule.status,type:promotion.productWise?.length?'Product Wise':promotion.amountWise?.length?'Amount Wise':'Percentage Wise',target:promotion.productWise?.length?promotion.productWise.reduce((sum,row)=>sum+N(row.targetQty),0):N(promotion.amountWise?.[0]?.totalAmount??promotion.percentageWise?.[0]?.totalAmount)};
+    });
+    return reportEnvelope({name,financialYear,period,rows,summary:{promotions:rows.length,activities:new Set(rows.map(row=>row.activity)).size},source:'Promotional activities and configured invoice reward rules'});
   }
   if (kind === "transactions") {
     const [sales, purchases, receipts, payments, expenses, notes] = await Promise.all([

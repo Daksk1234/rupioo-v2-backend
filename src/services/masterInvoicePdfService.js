@@ -1,3 +1,4 @@
+import {buildInvoiceTaxSummary} from "./invoiceMath.js";
 import PDFDocument from "pdfkit";
 import QRCode from "qrcode";
 
@@ -21,16 +22,17 @@ const customerContact = (customer = {}) => {
   const contacts = Array.isArray(customer.contacts) ? customer.contacts : [];
   return contacts.find((x) => x?.primary) || contacts.find((x) => x?.email || x?.mobile) || {};
 };
-const customerAddress = (customer = {}, invoice = {}) => {
+const customerAddress = (customer = {}, invoice = {}, shipping = false) => {
   const addresses = Array.isArray(customer.addresses) ? customer.addresses : [];
   const billing = addresses.find((x) => String(x?.type || "BILLING").toUpperCase() === "BILLING") || {};
+  const destination = shipping ? addresses.find(row=>["SHIPPING","DELIVERY","SHIP_TO"].includes(String(row.type || "").toUpperCase())) || billing : billing;
   return {
     // Invoice print must always prefer the customer's principal/business (BILLING) address.
     // addressSnapshot is only a fallback for historical records that have no billing address.
-    address: first(billing.address, customer.ownerAddress, invoice.addressSnapshot),
-    city: first(billing.city, customer.ownerCity),
-    state: first(billing.state, customer.ownerState),
-    pincode: first(billing.pincode, customer.ownerPincode),
+    address: first(destination.address, customer.ownerAddress, invoice.addressSnapshot),
+    city: first(destination.city, customer.ownerCity),
+    state: first(destination.state, customer.ownerState),
+    pincode: first(destination.pincode, customer.ownerPincode),
   };
 };
 
@@ -43,71 +45,45 @@ const moneyWordsUnder1000 = (num) => {
   if (x > 0) out.push(ones[x]);
   return out.join(" ");
 };
-const amountInWords = (value) => {
-  let x = Math.round(Math.abs(n(value)));
-  if (!x) return "Rupees Zero Only";
+const indianNumberWords = (value) => {
+  let x = Math.floor(value);
+  if (!x) return "Zero";
   const parts = [];
   const crore = Math.floor(x / 10000000); x %= 10000000;
   const lakh = Math.floor(x / 100000); x %= 100000;
   const thousand = Math.floor(x / 1000); x %= 1000;
-  if (crore) parts.push(`${moneyWordsUnder1000(crore)} Crore`);
+  if (crore) parts.push(`${indianNumberWords(crore)} Crore`);
   if (lakh) parts.push(`${moneyWordsUnder1000(lakh)} Lakh`);
   if (thousand) parts.push(`${moneyWordsUnder1000(thousand)} Thousand`);
   if (x) parts.push(moneyWordsUnder1000(x));
-  return `Rupees ${parts.join(" ")} Only`;
+  return parts.join(" ");
+};
+export const amountInWords = (value) => {
+  const paise = Math.round(Math.abs(n(value)) * 100);
+  const rupees = Math.floor(paise / 100), remainder = paise % 100;
+  return `${n(value) < 0 ? "Minus " : ""}Rupees ${indianNumberWords(rupees)}${remainder ? ` and ${moneyWordsUnder1000(remainder)} Paise` : ""} Only`;
 };
 
-function buildHsnRows(invoice = {}) {
-  const items = Array.isArray(invoice.items) ? invoice.items : [];
-  const groups = new Map();
-  let basicTotal = 0;
-  let maxRate = 0;
-  for (const item of items) {
-    const hsn = text(first(item.hsnSnapshot, item.hsnCodeSnapshot, item.hsnCode)) || "NA";
-    const rate = n(first(item.gstRateSnapshot, item.gstRate));
-    const base = n(first(item.taxable, item.taxableAmount, n(item.qty) * n(first(item.basicRate, item.rate))));
-    const key = `${hsn}|${rate}`;
-    const row = groups.get(key) || { hsn, rate, base: 0 };
-    row.base += base;
-    groups.set(key, row);
-    basicTotal += base;
-    maxRate = Math.max(maxRate, rate);
-  }
-  const discount = Math.max(0, n(invoice.billDiscount));
-  const charges = Math.max(0, n(invoice.otherCharges));
-  const isIGST = String(invoice.gstType || "").toUpperCase() === "IGST";
-  const rows = [];
-  for (const g of groups.values()) {
-    const share = basicTotal > 0 ? g.base / basicTotal : 0;
-    const taxable = Math.max(0, g.base - discount * share);
-    if (isIGST) {
-      const igst = taxable * g.rate / 100;
-      rows.push({ hsn: g.hsn, rate: g.rate, taxable, cgst: 0, sgst: 0, igst, total: taxable + igst });
-    } else {
-      const cgst = taxable * (g.rate / 2) / 100;
-      rows.push({ hsn: g.hsn, rate: g.rate, taxable, cgst, sgst: cgst, igst: 0, total: taxable + cgst * 2 });
-    }
-  }
-  if (charges > 0) {
-    if (isIGST) {
-      const igst = charges * maxRate / 100;
-      rows.push({ hsn: `CHARGES @ ${f2(maxRate)}%`, rate: maxRate, taxable: charges, cgst: 0, sgst: 0, igst, total: charges + igst });
-    } else {
-      const cgst = charges * (maxRate / 2) / 100;
-      rows.push({ hsn: `CHARGES @ ${f2(maxRate)}%`, rate: maxRate, taxable: charges, cgst, sgst: cgst, igst: 0, total: charges + cgst * 2 });
-    }
-  }
-  return { rows, basicTotal, discount, charges, isIGST };
+export function buildHsnRows(invoice = {}) {
+  const items = (invoice.items || []).map((item, index) => ({
+    productId: item.productId || `print-${index}`,
+    hsnCode: first(item.hsnSnapshot, item.hsnCodeSnapshot, item.hsnCode),
+    gstRate: n(first(item.gstRateSnapshot, item.gstRate)),
+    taxable: n(first(item.taxable, item.taxableAmount, n(item.qty) * n(first(item.basicRate, item.rate)))),
+  }));
+  const summary = buildInvoiceTaxSummary(items, invoice.billDiscount, invoice.otherCharges, invoice.gstType);
+  return { rows: summary.rows, basicTotal: summary.subtotal, discount: summary.discount,
+    charges: summary.charges, isIGST: String(invoice.gstType || "").toUpperCase() === "IGST" };
 }
 
 function border(doc, x, y, w, h, width = 0.6) {
-  doc.lineWidth(width).rect(x, y, w, h).stroke("#000");
+  doc.lineWidth(width).rect(x, y, w, h).stroke("#d6e0ed");
 }
 function vline(doc, x, y, h) { doc.moveTo(x, y).lineTo(x, y + h).stroke(); }
 function hline(doc, x, y, w) { doc.moveTo(x, y).lineTo(x + w, y).stroke(); }
 function cellText(doc, value, x, y, w, h, opts = {}) {
   const size = opts.size ?? 8;
-  doc.font(opts.bold ? "Helvetica-Bold" : "Helvetica").fontSize(size).fillColor("#000");
+  doc.font(opts.bold ? "Helvetica-Bold" : "Helvetica").fontSize(size).fillColor(opts.color || "#000");
   const align = opts.align || "left";
   const pad = opts.pad ?? 3;
   const tx = x + pad;
@@ -134,28 +110,28 @@ function drawRupioFooter(doc) {
 }
 
 function drawEInvoiceBlock(doc, ctx, y) {
-  const h = 62;
-  const qrW = 62;
-  const leftW = W - qrW;
-  border(doc, M, y, W, h);
-  vline(doc, M + leftW, y, h);
-
-  cellText(doc, "GST E-INVOICE DETAILS", M + 3, y + 2, leftW - 6, 14, { bold: true, size: 7.5, middle: false });
-  hline(doc, M, y + 16, leftW);
-
-  const status = ctx.eInvoiceStatus || "NOT GENERATED";
-  cellText(doc, `Status: ${status}`, M + 4, y + 18, leftW * 0.27, 15, { bold: true, size: 6.5 });
-  cellText(doc, `Ack No: ${ctx.eInvoiceAckNo || "-"}`, M + leftW * 0.27, y + 18, leftW * 0.36, 15, { size: 6.5 });
-  cellText(doc, `Ack Date: ${ctx.eInvoiceAckDate || "-"}`, M + leftW * 0.63, y + 18, leftW * 0.37 - 4, 15, { size: 6.5 });
-  hline(doc, M, y + 34, leftW);
-  cellText(doc, `IRN: ${ctx.eInvoiceIrn || "-"}`, M + 4, y + 36, leftW - 8, 23, { size: 6.2, middle: false, wrap: true });
-
-  const qx = M + leftW;
-  cellText(doc, "E-INVOICE QR", qx, y + 2, qrW, 12, { bold: true, size: 6.2, align: "center", middle: false });
-  if (!drawImageContain(doc, ctx.eInvoiceQrBuffer, qx + 10, y + 14, qrW - 20, 42)) {
-    cellText(doc, "IRP QR", qx, y + 22, qrW, 24, { size: 6.5, align: "center" });
+  if (!ctx.showEInvoice) return y;
+  const detailed=ctx.eInvoiceIrn || ctx.eInvoiceAckNo || ctx.eInvoiceAckDate || ctx.eInvoiceQrBuffer;
+  const status=ctx.eInvoiceStatus || "NOT GENERATED";
+  const h=detailed ? 88 : 24;
+  const contentW=ctx.eInvoiceQrBuffer ? W-94 : W;
+  doc.roundedRect(M,y,W,h,5).fill("#f1f5f9");
+  cellText(doc,"GST E-INVOICE",M+8,y+3,contentW*.45,18,{size:6.8,bold:true,color:"#475569",middle:false});
+  cellText(doc,`Status: ${status}`,M+contentW*.45,y+3,contentW*.55-10,18,{size:6.8,bold:true,color:"#475569",align:"right",middle:false});
+  if (detailed) {
+    cellText(doc,`Ack No: ${ctx.eInvoiceAckNo || "-"}`,M+8,y+25,contentW*.55-8,16,{size:7,color:"#334155",middle:false});
+    cellText(doc,`Ack Date: ${ctx.eInvoiceAckDate || "-"}`,M+contentW*.55,y+25,contentW*.45-10,16,{size:7,color:"#334155",align:"right",middle:false});
+    cellText(doc,"IRN",M+8,y+45,contentW-18,12,{size:6.3,bold:true,color:"#64748b",middle:false,pad:1});
+    cellText(doc,ctx.eInvoiceIrn || "-",M+8,y+57,contentW-18,25,{size:7,color:"#172b4d",middle:false,pad:1});
+    if (ctx.eInvoiceQrBuffer) {
+      const qx=M+W-86;
+      doc.roundedRect(qx,y+5,81,78,3).fill("#ffffff");
+      drawImageContain(doc,ctx.eInvoiceQrBuffer,qx+9,y+8,63,63);
+      cellText(doc,"E-INVOICE QR",qx,y+70,81,12,{size:5.6,bold:true,color:"#64748b",align:"center",pad:1});
+    }
   }
-  return y + h;
+  doc.strokeColor("#000").fillColor("#000");
+  return y+h+6;
 }
 
 function drawTopNote(doc, appLogo) {
@@ -172,112 +148,181 @@ function drawTopNote(doc, appLogo) {
 }
 
 function drawHeader(doc, ctx, y) {
-  const h = 110;
-  const c1 = W * 0.25, c2 = W * 0.5, c3 = W * 0.25;
-  border(doc, M, y, W, h);
-  vline(doc, M + c1, y, h); vline(doc, M + c1 + c2, y, h);
+  const panelW=158,panelX=M+W-panelW;
+  const companyX=M+88,companyW=panelX-companyX-16;
+  const address=[ctx.companyAddress,[ctx.companyCity,ctx.companyState,ctx.companyPincode].filter(Boolean).join(", ")].filter(Boolean).join("\n");
+  const contact=[ctx.companyEmail,ctx.companyMobile].filter(Boolean).join("  |  ");
+  const heightOf=(value,size,bold,width)=>{
+    doc.font(bold ? "Helvetica-Bold" : "Helvetica").fontSize(size);
+    return value ? Math.ceil(doc.heightOfString(value,{width,lineGap:0}))+6 : 0;
+  };
+  const nameH=heightOf(ctx.companyName,14,true,companyW-6);
+  const addressH=heightOf(address,7.6,false,companyW-6);
+  const numberH=heightOf(ctx.invoiceNo,9,true,panelW-26);
+  const bodyH=Math.max(104,nameH+addressH+18,numberH+87);
+  const contactH=Math.max(21,heightOf(contact,7,false,W-220)+4);
+  const h=bodyH+contactH;
+  doc.lineWidth(.65).roundedRect(M,y,W,h,6).fillAndStroke("#ffffff","#d6e0ed");
+  doc.save().roundedRect(M,y,W,h,6).clip();
+  doc.rect(M,y,W*.76,4).fill("#172b4d");
+  doc.rect(M+W*.76,y,W*.24,4).fill("#0d9488");
+  doc.rect(M,y+bodyH,W,contactH).fill("#f1f5f9");
+  doc.restore();
 
-  if (!drawImageContain(doc, ctx.companyLogo, M + 8, y + 8, c1 - 16, h - 16)) {
-    cellText(doc, ctx.companyName || "LOGO", M, y, c1, h, { bold: true, size: 11, align: "center" });
+  const logoY=y+14;
+  doc.roundedRect(M+12,logoY,64,60,5).fill("#f7f9fc");
+  if (!drawImageContain(doc,ctx.companyLogo,M+17,logoY+5,54,50)) {
+    const initials=ctx.companyName.split(/\s+/).filter(Boolean).slice(0,2).map(word=>word[0]).join("").toUpperCase();
+    cellText(doc,initials,M+12,logoY,64,60,{size:20,bold:true,color:"#2457a7",align:"center"});
   }
+  cellText(doc,ctx.companyName,companyX,y+13,companyW,nameH,{size:14,bold:true,color:"#172b4d",middle:false});
+  if (address) cellText(doc,address,companyX,y+13+nameH,companyW,addressH,{size:7.6,color:"#475569",middle:false});
 
-  const cx = M + c1;
-  cellText(doc, ctx.companyName, cx + 3, y + 8, c2 - 6, 18, { bold: true, size: 13, align: "center", middle: false });
-  cellText(doc, [ctx.companyAddress, [ctx.companyCity, ctx.companyState, ctx.companyPincode].filter(Boolean).join(" ")].filter(Boolean).join("\n"), cx + 4, y + 31, c2 - 8, 28, { size: 8.5, align: "center", middle: false });
-  cellText(doc, [ctx.companyEmail, ctx.companyMobile].filter(Boolean).join(" | "), cx + 4, y + 62, c2 - 8, 14, { size: 8.5, align: "center" });
-  cellText(doc, ctx.companyGstin ? `GSTIN: ${ctx.companyGstin}` : "", cx + 4, y + 80, c2 - 8, 16, { bold: true, size: 9, align: "center" });
+  doc.roundedRect(panelX,y+12,panelW-12,bodyH-23,5).fill("#edf4ff");
+  cellText(doc,ctx.isPerforma ? "PERFORMA INVOICE" : "TAX INVOICE",panelX+6,y+18,panelW-24,20,{size:ctx.isPerforma ? 11 : 15,bold:true,color:"#172b4d",align:"right",middle:false});
+  cellText(doc,"INVOICE NUMBER",panelX+6,y+44,panelW-24,12,{size:6.2,bold:true,color:"#64748b",align:"right",middle:false,pad:1});
+  cellText(doc,ctx.invoiceNo || "-",panelX+6,y+57,panelW-24,numberH || 16,{size:9,bold:true,color:"#2457a7",align:"right",middle:false,pad:1});
+  cellText(doc,`DATE  ${ctx.invoiceDate || "-"}`,panelX+6,y+60+(numberH || 16),panelW-24,16,{size:7.8,bold:true,color:"#334155",align:"right",middle:false,pad:1});
+  cellText(doc,ctx.companyGstin ? `GSTIN: ${ctx.companyGstin}` : "",M+11,y+bodyH,187,contactH,{size:8,bold:true,color:"#172b4d"});
+  cellText(doc,contact,M+202,y+bodyH,W-214,contactH,{size:7,color:"#475569",align:"right"});
+  doc.strokeColor("#000").fillColor("#000");
+  return y+h+6;
+}
 
-  const qx = M + c1 + c2;
-  cellText(doc, "QR CODE", qx, y + 3, c3, 14, { bold: true, size: 9, align: "center" });
-  if (!drawImageContain(doc, ctx.qrBuffer, qx + 23, y + 18, c3 - 46, 72)) {
-    cellText(doc, "NO QR", qx, y + 30, c3, 46, { size: 8, align: "center" });
+function partyCardLayout(doc, party, width) {
+  const sections = [
+    {value:party.name || "Customer",size:8.5,bold:true,color:"#172b4d"},
+    {value:[party.address,[party.city,party.state,party.pincode].filter(Boolean).join(", ")].filter(Boolean).join("\n") || "-",size:7.3,color:"#475569"},
+    {value:[party.mobile,party.email].filter(Boolean).join(" | "),size:6.8,color:"#64748b"},
+  ].filter(section=>section.value);
+  for (const section of sections) {
+    doc.font(section.bold ? "Helvetica-Bold" : "Helvetica").fontSize(section.size);
+    section.height=Math.ceil(doc.heightOfString(section.value,{width:width-18,lineGap:0}))+7;
   }
-  cellText(doc, `FOR ${ctx.companyName}`, qx + 2, y + 92, c3 - 4, 14, { size: 7, align: "center" });
-  return y + h;
+  return {sections,height:Math.max(92,24+sections.reduce((sum,section)=>sum+section.height,0)+22)};
+}
+
+function drawPartyCard(doc, party, layout, x, y, width, height, title, color, tint) {
+  doc.lineWidth(.65).roundedRect(x,y,width,height,6).fillAndStroke("#ffffff","#d6e0ed");
+  doc.roundedRect(x+1,y+1,width-2,21,5).fill(tint);
+  doc.rect(x+1,y+12,width-2,10).fill(tint);
+  cellText(doc,title,x+7,y+3,width-14,16,{size:7.4,bold:true,color,middle:false});
+  let textY=y+24;
+  for (const section of layout.sections) {
+    cellText(doc,section.value,x+6,textY,width-12,section.height,{...section,middle:false});
+    textY+=section.height;
+  }
+  doc.roundedRect(x+8,y+height-22,width-16,16,3).fill("#f4f7fb");
+  cellText(doc,`GSTIN: ${party.gstin || "Not registered"}`,x+8,y+height-22,width-16,16,{size:6.8,bold:true,color:"#334155",pad:1});
 }
 
 function drawPartyMeta(doc, ctx, y) {
-  const h = 126;
-  const w1 = W * 0.30, w2 = W * 0.30, w3 = W * 0.40;
-  border(doc, M, y, W, h);
-  vline(doc, M + w1, y, h); vline(doc, M + w1 + w2, y, h);
-
-  const partyLines = [ctx.partyName, ctx.partyAddress, [ctx.partyCity, ctx.partyState, ctx.partyPincode].filter(Boolean).join(" "), ctx.partyEmail, ctx.partyMobile, ctx.partyGstin ? `GSTIN: ${ctx.partyGstin}` : ""].filter(Boolean);
-  cellText(doc, `Bill To: ${ctx.partyName}`, M + 4, y + 5, w1 - 8, 16, { bold: true, size: 8, middle: false });
-  cellText(doc, partyLines.slice(1).join("\n"), M + 4, y + 24, w1 - 8, h - 29, { size: 7.5, middle: false });
-
-  cellText(doc, `Ship To: ${ctx.partyName}`, M + w1 + 4, y + 5, w2 - 8, 16, { bold: true, size: 8, middle: false });
-  cellText(doc, partyLines.slice(1).join("\n"), M + w1 + 4, y + 24, w2 - 8, h - 29, { size: 7.5, middle: false });
-
-  const mx = M + w1 + w2;
-  const lineH = 18;
-  hline(doc, mx, y + lineH, w3);
-  cellText(doc, `Invoice No: ${ctx.invoiceNo}`, mx + 2, y, w3 * .60, lineH, { bold: true, size: 7.5 });
-  cellText(doc, `Date: ${ctx.invoiceDate}`, mx + w3 * .60, y, w3 * .40, lineH, { bold: true, size: 7.5 });
-  let ry = y + lineH;
-  const metaRows = [];
-  if (ctx.ewayBill) metaRows.push(`E-Way Bill: ${ctx.ewayBill}`);
-  if (ctx.ledgerStr) metaRows.push(`Ledger (Closing): ${ctx.ledgerStr}`);
-  if (ctx.lastPaymentText) metaRows.push(`Last Payment: ${ctx.lastPaymentText}`);
-  metaRows.push(`TRANSPORTER NAME: ${ctx.transporterName || "-"}`);
-  metaRows.push(`ADDRESS: ${ctx.transporterAddress || "-"}`);
-  metaRows.push(`MOBILE NO: ${ctx.transporterMobile || "-"}`);
-  if (ctx.biltyNo) metaRows.push(`CN / Bilty No: ${ctx.biltyNo}`);
-  const remainingH = h - lineH;
-  const each = remainingH / metaRows.length;
-  for (const row of metaRows) {
-    if (ry > y + lineH) hline(doc, mx, ry, w3);
-    cellText(doc, row, mx + 2, ry, w3 - 4, each, { bold: true, size: 7.2, middle: true });
-    ry += each;
+  const gap=6,cardW=(W-gap*2)/3;
+  const billing={name:ctx.partyName,address:ctx.partyAddress,city:ctx.partyCity,state:ctx.partyState,pincode:ctx.partyPincode,email:ctx.partyEmail,mobile:ctx.partyMobile,gstin:ctx.partyGstin};
+  const shipping={...billing,address:ctx.shipAddress,city:ctx.shipCity,state:ctx.shipState,pincode:ctx.shipPincode};
+  const billLayout=partyCardLayout(doc,billing,cardW),shipLayout=partyCardLayout(doc,shipping,cardW);
+  const accountSections=[
+    {value:"CURRENT LEDGER BALANCE",size:6.2,bold:true,color:"#64748b"},
+    {value:ctx.ledgerStr,size:9,bold:true,color:ctx.ledgerStr.endsWith("CR")?"#087f6e":"#2457a7"},
+    {value:`Salesperson: ${ctx.salespersonName || "Unassigned"}`,size:7.2,color:"#334155"},
+    ...(ctx.outsideTransport ? [
+      {value:`Transporter: ${ctx.transporterName || "Unavailable"}`,size:7.2,bold:true,color:"#172b4d"},
+      {value:`Address: ${ctx.transporterAddress || "Unavailable"}`,size:7,color:"#475569"},
+      {value:`Mobile: ${ctx.transporterMobile || "Unavailable"}`,size:7,color:"#475569"},
+    ] : []),
+  ];
+  for(const section of accountSections){
+    doc.font(section.bold?"Helvetica-Bold":"Helvetica").fontSize(section.size);
+    section.height=Math.ceil(doc.heightOfString(section.value,{width:cardW-18,lineGap:0}))+7;
   }
-  return y + h;
+  const cardH=Math.max(billLayout.height,shipLayout.height,28+accountSections.reduce((sum,section)=>sum+section.height,0));
+  drawPartyCard(doc,billing,billLayout,M,y,cardW,cardH,"Bill To", "#2457a7", "#edf4ff");
+  drawPartyCard(doc,shipping,shipLayout,M+cardW+gap,y,cardW,cardH,"Ship To", "#087f6e", "#eaf8f3");
+  const accountX=M+(cardW+gap)*2;
+  doc.lineWidth(.65).roundedRect(accountX,y,cardW,cardH,6).fillAndStroke("#f7f9fc","#d6e0ed");
+  cellText(doc,"Account & Dispatch",accountX+7,y+3,cardW-14,17,{size:7.4,bold:true,color:"#475569",middle:false});
+  let accountY=y+24;
+  for(const section of accountSections){
+    cellText(doc,section.value,accountX+6,accountY,cardW-12,section.height,{...section,middle:false});
+    accountY+=section.height;
+  }
+  const details=[ctx.biltyNo && `CN / Bilty: ${ctx.biltyNo}`,ctx.ewayBill && `E-Way Bill: ${ctx.ewayBill}`,ctx.lastPaymentText && `Last payment: ${ctx.lastPaymentText}`].filter(Boolean).join("  |  ");
+  doc.font("Helvetica").fontSize(7);
+  const dispatchH=details ? Math.max(18,Math.ceil(doc.heightOfString(details,{width:W-16,lineGap:0}))+8) : 0;
+  const dispatchY=y+cardH+4;
+  if(details){
+    doc.roundedRect(M,dispatchY,W,dispatchH,4).fill("#f7f9fc");
+    cellText(doc,details,M+4,dispatchY,W-8,dispatchH,{size:7,color:"#475569"});
+  }
+  doc.strokeColor("#000").fillColor("#000");
+  return dispatchY+dispatchH+4;
 }
 
-const ITEM_COLS = [0.05, 0.40, 0.10, 0.10, 0.10, 0.10, 0.15];
-const ITEM_HEADERS = ["S.NO", "PARTICULARS", "HSN/SAC", "TAX RATE", "QNTY", "PRICE", "AMOUNT"];
+const ITEM_COLS = [0.045, 0.345, 0.10, 0.08, 0.09, 0.07, 0.115, 0.155];
+const ITEM_HEADERS = ["S.NO", "PARTICULARS", "HSN/SAC", "TAX RATE", "QNTY", "UNIT", "PRICE", "AMOUNT"];
 function drawItemHeader(doc, y) {
-  const h = 18; border(doc, M, y, W, h);
+  const h = 21;
+  doc.rect(M,y,W,h).fill("#172b4d");
   let x = M;
-  ITEM_COLS.forEach((p, i) => { const cw = W * p; if (i) vline(doc, x, y, h); cellText(doc, ITEM_HEADERS[i], x, y, cw, h, { size: 7.2, align: "center" }); x += cw; });
+  ITEM_COLS.forEach((p, i) => { const cw = W * p; cellText(doc, ITEM_HEADERS[i], x, y, cw, h, { size: 6.8, bold:true,color:"#ffffff",align: i===1?"left":"center" }); x += cw; });
   return y + h;
+}
+function itemRowHeight(doc,item) {
+  doc.font("Helvetica").fontSize(7.2);
+  const name=first(item.nameSnapshot,item.productNameSnapshot,item.sku,"-");
+  const hsn=first(item.hsnSnapshot,item.hsnCodeSnapshot,item.hsnCode,"-");
+  return Math.max(18,Math.ceil(doc.heightOfString(text(name),{width:W*ITEM_COLS[1]-8,lineGap:0}))+8,
+    Math.ceil(doc.heightOfString(text(hsn),{width:W*ITEM_COLS[2]-6,lineGap:0}))+8);
 }
 function drawItemRows(doc, items, y, startIndex = 0) {
-  const rowH = 18;
   for (let i = 0; i < items.length; i++) {
-    const item = items[i]; border(doc, M, y, W, rowH);
+    const item = items[i],rowH=itemRowHeight(doc,item);
+    if((startIndex+i)%2===1)doc.rect(M,y,W,rowH).fill("#f7f9fc");
+    border(doc, M, y, W, rowH);
     const name = first(item.nameSnapshot, item.productNameSnapshot, item.sku, "-");
     const hsn = first(item.hsnSnapshot, item.hsnCodeSnapshot, item.hsnCode, "-");
     const rate = n(first(item.gstRateSnapshot, item.gstRate));
     const qty = n(item.qty);
     const price = n(first(item.effectiveRate, item.basicRate, item.rate));
     const amount = n(first(item.taxable, item.taxableAmount, qty * price));
-    const vals = [startIndex + i + 1, name, hsn, rate ? `${f2(rate)}%` : "0", f2(qty), f2(price), f2(amount)];
+    const unit = first(item.unit, item.netUnit, item.unitSnapshot, item.uqc, "PCS");
+    const vals = [startIndex + i + 1, name, hsn, rate ? `${f2(rate)}%` : "0", f2(qty), unit, f2(price), f2(amount)];
     let x = M;
-    ITEM_COLS.forEach((p, c) => { const cw = W * p; if (c) vline(doc, x, y, rowH); cellText(doc, vals[c], x, y, cw, rowH, { size: 7.2, align: c === 1 ? "center" : "center" }); x += cw; });
+    ITEM_COLS.forEach((p, c) => { const cw = W * p; if (c) vline(doc, x, y, rowH); cellText(doc, vals[c], x, y, cw, rowH, { size: 7.2,bold:c===7,color:c===1?"#172b4d":"#334155",align:c===1?"left":[4,6,7].includes(c)?"right":"center" }); x += cw; });
     y += rowH;
   }
   return y;
 }
 
+function totalsLayout(doc, ctx) {
+  const words = `Amount in words: ${amountInWords(ctx.grandTotal)}`;
+  doc.font("Helvetica-Bold").fontSize(8);
+  const wordsH = Math.max(24, Math.ceil(doc.heightOfString(words,{width:W-18,lineGap:0}))+12);
+  const bankH = ctx.qrBuffer ? 82 : 42;
+  const rowH = 17, headerH = 22;
+  const summaryRows = 4 + (ctx.hsn.discount > 0 ? 1 : 0) + (ctx.hsn.charges > 0 ? 1 : 0) + (ctx.hsn.isIGST ? 1 : 2);
+  const bodyH = Math.max(headerH + rowH*(ctx.hsn.rows.length+1) + bankH,summaryRows*17+10);
+  return {words,wordsH,bankH,rowH,headerH,bodyH,height:wordsH+bodyH};
+}
+
 function drawTotals(doc, ctx, y) {
   const leftW = W * .70, rightW = W * .30;
   const { rows, basicTotal, discount, charges, isIGST } = ctx.hsn;
-  const rowH = 15;
-  const leftNeeded = 16 + rowH * (rows.length + 2) + 42;
-  const summaryRows = 4 + (discount > 0 ? 1 : 0) + (charges > 0 ? 1 : 0) + (isIGST ? 1 : 2);
-  const rightNeeded = Math.max(leftNeeded, summaryRows * 17 + 12);
-  const h = rightNeeded;
-  border(doc, M, y, W, h);
+  const {words,wordsH,bankH,rowH,headerH,bodyH:h,height} = totalsLayout(doc,ctx);
+  const top = y;
+  border(doc, M, y, W, height);
+  cellText(doc, words, M+4, y, W-8, wordsH, {bold:true,size:8,middle:false,pad:5});
+  y += wordsH;
+  hline(doc,M,y,W);
   vline(doc, M + leftW, y, h);
-
-  cellText(doc, `Total: ${amountInWords(ctx.grandTotal)}`, M, y, leftW, 16, { bold: true, size: 7.5, align: "center" });
-  hline(doc, M, y + 16, leftW);
 
   const cols = [0.25, 0.18, 0.12, 0.10, 0.10, 0.10, 0.15];
   const heads = ["HSN/SAC", "TAXABLE VALUE", "TAX RATE", "CGST", "SGST", "IGST", "TOTAL"];
-  let hy = y + 16, x = M;
-  cols.forEach((p, i) => { const cw = leftW * p; if (i) vline(doc, x, hy, rowH); cellText(doc, heads[i], x, hy, cw, rowH, { bold: true, size: 6.5, align: "center" }); x += cw; });
-  hline(doc, M, hy + rowH, leftW); hy += rowH;
+  let hy = y, x = M;
+  doc.rect(M,hy,leftW,headerH).fill("#f1f5f9");
+  doc.strokeColor("#d6e0ed");
+  cols.forEach((p, i) => { const cw = leftW * p; if (i) vline(doc, x, hy, headerH); cellText(doc, heads[i], x, hy, cw, headerH, { bold: true, size: 6.5, align: "center" }); x += cw; });
+  hline(doc, M, hy + headerH, leftW); hy += headerH;
 
   let taxSum = { taxable: 0, cgst: 0, sgst: 0, igst: 0, total: 0 };
   for (const row of rows) {
@@ -290,14 +335,15 @@ function drawTotals(doc, ctx, y) {
   cols.forEach((p, i) => { const cw = leftW * p; if (i) vline(doc, x, hy, rowH); cellText(doc, tvals[i], x, hy, cw, rowH, { bold: true, size: 6.8, align: "center" }); x += cw; });
   hline(doc, M, hy + rowH, leftW); hy += rowH;
 
-  const bankY = y + h - 42;
+  const bankY = y + h - bankH;
   hline(doc, M, bankY, leftW);
-  const bankCols = ["Bank Name", "A/C No.", "IFSC Code", "MICR No."];
-  const bankVals = [ctx.bankName || "-", ctx.accountNumber || "-", ctx.ifsc || "-", ctx.micr || "-"];
+  const bankCols = ["Bank Name", "A/C No.", "IFSC Code", "Payment QR"];
+  const bankVals = [ctx.bankName || "-", ctx.accountNumber || "-", ctx.ifsc || "-"];
   for (let i = 0; i < 4; i++) {
-    const bx = M + i * (leftW / 4); if (i) vline(doc, bx, bankY, 42);
-    cellText(doc, `${bankCols[i]}:`, bx + 2, bankY + 2, leftW / 4 - 4, 16, { bold: true, size: 6.8, middle: false });
-    cellText(doc, bankVals[i], bx + 2, bankY + 18, leftW / 4 - 4, 20, { size: 6.8, middle: false });
+    const bx = M + i * (leftW / 4); if (i) vline(doc, bx, bankY, bankH);
+    cellText(doc, `${bankCols[i]}:`, bx + 2, bankY + 2, leftW / 4 - 4, 14, { bold: true, size: 6.8, middle: false });
+    if (i < 3) cellText(doc, bankVals[i], bx + 2, bankY + 18, leftW / 4 - 4, bankH-20, { size: 6.8, middle: false });
+    else if (!drawImageContain(doc,ctx.qrBuffer,bx+(leftW/4-62)/2,bankY+16,62,62)) cellText(doc,"Not configured",bx,bankY+16,leftW/4,24,{size:6.5,align:"center"});
   }
 
   let sy = y + 3;
@@ -311,46 +357,66 @@ function drawTotals(doc, ctx, y) {
   summary.push(["Grand Total", f2(ctx.grandTotal)]);
   for (let i = 0; i < summary.length; i++) {
     const last = i === summary.length - 1;
+    if(last)doc.rect(sx,sy,sw,21).fill("#edf4ff");
     if (i) hline(doc, sx, sy, sw);
-    cellText(doc, summary[i][0], sx, sy, sw * .60, 17, { bold: last || ["Taxable Value", "CGST", "SGST", "IGST", "RoundOff"].includes(summary[i][0]), size: 7.2 });
-    cellText(doc, summary[i][1], sx + sw * .60, sy, sw * .40, 17, { bold: last, size: 7.2, align: "right" });
+    cellText(doc, summary[i][0], sx, sy, sw * .54, last?21:17, { bold: last, size: 7.2,color:"#172b4d" });
+    cellText(doc, summary[i][1], sx + sw * .54, sy, sw * .46, last?21:17, { bold: last, size: last?8.4:7.2,color:"#172b4d",align: "right",pad:2 });
     sy += 17;
   }
-  return y + h;
+  return top + height;
+}
+
+function termsSignatureLayout(doc,ctx) {
+  const terms = ctx.terms || "GOODS ONCE SOLD CANNOT BE TAKEN BACK, TRANSPORTATION RISK AT BUYER SIDE";
+  doc.font("Helvetica").fontSize(6.8);
+  const termsH=Math.ceil(doc.heightOfString(terms,{width:W*.70-16,lineGap:0}));
+  doc.font("Helvetica").fontSize(7);
+  const nameH=Math.max(14,Math.ceil(doc.heightOfString(`For ${ctx.companyName}`,{width:W*.30-14,lineGap:0}))+6);
+  return {terms,nameH,height:Math.max(58,termsH+30,nameH+42)};
 }
 
 function drawTermsSignature(doc, ctx, y) {
-  const h = 100, leftW = W * .70, rightW = W * .30;
+  const {terms,nameH,height:h} = termsSignatureLayout(doc,ctx);
+  const leftW = W * .70, rightW = W * .30;
   border(doc, M, y, W, h); vline(doc, M + leftW, y, h);
-  const textW = leftW * .70;
-  cellText(doc, "Terms & Conditions:", M + 4, y + 4, textW - 8, 14, { bold: true, size: 7.2, middle: false });
-  cellText(doc, ctx.terms || "GOODS ONCE SOLD CANNOT BE TAKEN BACK, TRANSPORTATION RISK AT BUYER SIDE", M + 4, y + 18, textW - 8, 44, { bold: true, size: 6.8, middle: false });
-  cellText(doc, `GPay No: ${ctx.gpayNumber || "-"}   |   UPI ID: ${ctx.upiId || "-"}`, M + 4, y + 67, textW - 8, 20, { size: 7, middle: false });
-
-  const qx = M + textW;
-  cellText(doc, "QR CODE", qx, y + 4, leftW - textW, 14, { bold: true, size: 8, align: "center" });
-  if (!drawImageContain(doc, ctx.qrBuffer, qx + 10, y + 20, leftW - textW - 20, 68)) cellText(doc, "NO QR", qx, y + 30, leftW - textW, 30, { size: 8, align: "center" });
+  cellText(doc, "Terms & Conditions:", M + 4, y + 3, leftW - 8, 14, { bold: true, size: 7.2, middle: false });
+  cellText(doc, terms, M + 4, y + 17, leftW - 8, h-21, { size: 6.8, middle: false });
 
   const sx = M + leftW;
-  cellText(doc, "For", sx + 4, y + 5, rightW - 8, 12, { size: 7, middle: false });
-  cellText(doc, ctx.companyName, sx + 4, y + 19, rightW - 8, 15, { size: 7, align: "center" });
-  if (!drawImageContain(doc, ctx.signature, sx + 15, y + 37, rightW - 30, 40)) cellText(doc, "SIGNATURE", sx, y + 43, rightW, 28, { size: 8, align: "center" });
-  cellText(doc, "AUTHORIZED SIGNATORY", sx + 4, y + 80, rightW - 8, 14, { size: 6.8, align: "right" });
+  cellText(doc, `For ${ctx.companyName}`, sx + 4, y + 3, rightW - 8, nameH, { size: 7, align: "center",middle:false });
+  if (!drawImageContain(doc, ctx.signature, sx + 15, y + nameH + 4, rightW - 30, 22)) hline(doc,sx+25,y+h-17,rightW-50);
+  cellText(doc, "AUTHORIZED SIGNATORY", sx + 4, y + h-14, rightW - 8, 12, { size: 6.8, align: "center" });
   return y + h;
+}
+
+function continuationLayout(doc, ctx, pageNo) {
+  const leftW=W*.59,rightW=W*.36;
+  const details=[ctx.companyGstin && `GSTIN: ${ctx.companyGstin}`,ctx.companyAddress].filter(Boolean).join("\n");
+  const reference=`Invoice No: ${ctx.invoiceNo}\nDate: ${ctx.invoiceDate}\nPage: ${pageNo}`;
+  doc.font("Helvetica-Bold").fontSize(10);
+  const nameH=Math.ceil(doc.heightOfString(ctx.companyName,{width:leftW-6}))+6;
+  doc.font("Helvetica").fontSize(7);
+  const detailsH=Math.ceil(doc.heightOfString(details,{width:leftW-6}))+6;
+  doc.font("Helvetica-Bold").fontSize(7.5);
+  const referenceH=Math.ceil(doc.heightOfString(reference,{width:rightW-6}))+6;
+  const height=Math.max(52,nameH+detailsH+14,referenceH+14);
+  return {leftW,rightW,details,reference,nameH,detailsH,referenceH,height};
 }
 
 function addContinuationPage(doc, ctx, pageNo) {
   drawRupioFooter(doc);
   doc.addPage({ size: "A4", margin: 0 });
   const y = M;
-  border(doc, M, y, W, 44);
-  cellText(doc, ctx.companyName, M + 5, y + 4, W * .55, 18, { bold: true, size: 11, middle: false });
-  cellText(doc, `${ctx.companyGstin ? `GSTIN: ${ctx.companyGstin}` : ""}\n${ctx.companyAddress}`, M + 5, y + 22, W * .55, 19, { size: 7, middle: false });
-  cellText(doc, `Invoice No: ${ctx.invoiceNo}\nDate: ${ctx.invoiceDate}\nPage: ${pageNo}`, M + W * .62, y + 5, W * .36, 34, { bold: true, size: 7.5, align: "right", middle: false });
-  return y + 44 + 8;
+  const {leftW,rightW,details,reference,nameH,detailsH,referenceH,height}=continuationLayout(doc,ctx,pageNo);
+  doc.lineWidth(.65).roundedRect(M,y,W,height,5).fillAndStroke("#f7f9fc","#d6e0ed");
+  cellText(doc,ctx.companyName,M+8,y+7,leftW,nameH,{bold:true,size:10,color:"#172b4d",middle:false});
+  cellText(doc,details,M+8,y+7+nameH,leftW,detailsH,{size:7,color:"#475569",middle:false});
+  cellText(doc,reference,M+W-rightW-8,y+7,rightW,referenceH,{bold:true,size:7.5,color:"#172b4d",align:"right",middle:false});
+  doc.strokeColor("#000").fillColor("#000");
+  return y+height+8;
 }
 
-export async function buildMasterSalesInvoicePdf({ invoice = {}, company = {}, customer = {}, bank = {}, ledgerSigned = null, lastPayment = null, companyLogo = null, signature = null, appLogo = null } = {}) {
+export async function buildMasterSalesInvoicePdf({ invoice = {}, company = {}, customer = {}, bank = {}, ledgerSigned = null, companySalesValue = 0, salespersonName = "", transporter = null, lastPayment = null, companyLogo = null, signature = null, appLogo = null } = {}) {
   // Database lookups return null when optional profile/bank records are absent.
   // Parameter defaults only handle undefined, so normalize before reading fields.
   company = company ?? {};
@@ -364,15 +430,19 @@ export async function buildMasterSalesInvoicePdf({ invoice = {}, company = {}, c
     try { qrBuffer = await QRCode.toBuffer(payload, { type: "png", width: 240, margin: 1, errorCorrectionLevel: "M" }); } catch { qrBuffer = null; }
   }
   const eInvoice = invoice.eInvoice && typeof invoice.eInvoice === "object" ? invoice.eInvoice : {};
+  // Automatic company-sales display threshold; customer turnover is unrelated.
+  const showEInvoice = n(companySalesValue) > 50000000;
   let eInvoiceQrBuffer = null;
-  if (text(eInvoice.signedQrPayload)) {
+  if (showEInvoice && text(eInvoice.signedQrPayload)) {
     try { eInvoiceQrBuffer = await QRCode.toBuffer(text(eInvoice.signedQrPayload), { type: "png", width: 180, margin: 1, errorCorrectionLevel: "M" }); } catch { eInvoiceQrBuffer = null; }
   }
   const c = customerContact(customer);
   const a = customerAddress(customer, invoice);
-  const ledgerStr = ledgerSigned === null || Number.isNaN(Number(ledgerSigned)) ? "" : `${Math.abs(Number(ledgerSigned)).toFixed(2)} ${Number(ledgerSigned) >= 0 ? "DR" : "CR"}`;
+  const shipping = customerAddress(customer, invoice, true);
+  const ledgerStr = ledgerSigned === null || ledgerSigned === undefined || !Number.isFinite(Number(ledgerSigned)) ? "Unavailable" : `INR ${Math.abs(Number(ledgerSigned)).toLocaleString("en-IN",{minimumFractionDigits:2,maximumFractionDigits:2})} ${Number(ledgerSigned) >= 0 ? "DR" : "CR"}`;
   const lastPaymentText = lastPayment ? `${dateOnly(lastPayment.date)}${n(lastPayment.amount) ? ` — INR ${f2(lastPayment.amount)}` : ""}` : "";
   const transport = invoice.transportAssignment || {};
+  const bookingStation = transport.bookingStationId ? transporter?.stations?.find(row => String(row._id || row.stationId || "") === String(transport.bookingStationId)) : null;
   const isPerforma =
     String(invoice.invoiceType || "").toUpperCase() === "PERFORMA" ||
     /^Performa\s+Invoice-/i.test(String(invoice.invoiceNo || ""));
@@ -399,8 +469,10 @@ export async function buildMasterSalesInvoicePdf({ invoice = {}, company = {}, c
     eInvoiceAckNo: text(eInvoice.ackNo),
     eInvoiceAckDate: dateOnly(eInvoice.ackDate),
     eInvoiceQrBuffer,
+    showEInvoice,
     partyName: first(invoice.customerNameSnapshot, customer.localName, customer.companyName),
     partyAddress: a.address,
+    shipAddress:shipping.address,shipCity:shipping.city,shipState:shipping.state,shipPincode:shipping.pincode,
     partyCity: a.city,
     partyState: a.state,
     partyPincode: a.pincode,
@@ -408,17 +480,17 @@ export async function buildMasterSalesInvoicePdf({ invoice = {}, company = {}, c
     partyMobile: c.mobile || customer.companyContactNumber || customer.ownerMobile || "",
     partyGstin: first(invoice.gstinSnapshot, customer.displayIdentifier && String(customer.displayIdentifier).length === 15 ? customer.displayIdentifier : ""),
     ledgerStr,
+    salespersonName: first(invoice.salespersonNameSnapshot,salespersonName),
     lastPaymentText,
-    transporterName: transport.transporterNameSnapshot || (transport.mode === "LOCAL" ? "LOCAL" : ""),
-    transporterAddress: first(transport.bookingStationAddressSnapshot, transport.deliveryStationAddressSnapshot),
-    transporterMobile: "",
-    biltyNo: first(invoice.delivery?.biltyNo, invoice.CNNumber),
+    outsideTransport: String(transport.mode || "").toUpperCase() === "OUTSIDE",
+    transporterName: first(transport.transporterNameSnapshot,transporter?.name),
+    transporterAddress: first(transport.transporterAddressSnapshot,transport.bookingStationAddressSnapshot,bookingStation?.address,transporter?.address),
+    transporterMobile: first(transport.transporterMobileSnapshot,bookingStation?.contacts?.find(row=>row.active!==false && row.phone)?.phone,transporter?.mobile),
+    biltyNo: first(invoice.consignmentNote?.cnNumber, invoice.delivery?.biltyNo, invoice.CNNumber),
     bankName: bank.bankName || "",
     accountNumber: bank.accountNumber || "",
     ifsc: bank.ifsc || "",
-    micr: bank.micr || "",
     upiId,
-    gpayNumber: first(company.gpayNumber, company.mobile),
     terms: company.invoiceTerms || "",
     grandTotal: n(invoice.grandTotal),
     roundOff: n(invoice.roundOff),
@@ -450,17 +522,6 @@ export async function buildMasterSalesInvoicePdf({ invoice = {}, company = {}, c
         doc.restore();
       }
 
-      if (ctx.isPerforma) {
-        // Keep the regular invoice layout unchanged; Performa gets only the
-        // requested top-most document title and its independent invoice number.
-        doc.font("Helvetica-Bold").fontSize(14).fillColor("#000");
-        doc.text("PERFORMA INVOICE", M, 8, {
-          width: W,
-          align: "center",
-          lineBreak: false,
-        });
-      }
-
       let y = M;
       y = drawHeader(doc, ctx, y);
       y = drawEInvoiceBlock(doc, ctx, y);
@@ -468,34 +529,43 @@ export async function buildMasterSalesInvoicePdf({ invoice = {}, company = {}, c
       y = drawItemHeader(doc, y);
 
       const items = Array.isArray(invoice.items) ? invoice.items : [];
-      const firstPageMax = 12;
-      let index = 0;
-      const firstItems = items.slice(0, firstPageMax);
-      y = drawItemRows(doc, firstItems, y, 0);
-      index += firstItems.length;
-
-      // Keep the invoice summary on the final page. Additional item pages use a
-      // compact continuation header but exactly the same line-item table.
-      let pageNo = 1;
-      while (index < items.length) {
-        const remaining = items.length - index;
-        const isLastChunk = remaining <= 17;
+      const totalsEstimate = totalsLayout(doc,ctx).height;
+      const termsEstimate = termsSignatureLayout(doc,ctx).height;
+      const summaryHeight=6+totalsEstimate+termsEstimate;
+      const rowHeights=items.map(item=>itemRowHeight(doc,item));
+      const remainingHeights=Array(items.length+1).fill(0);
+      for(let i=items.length-1;i>=0;i--)remainingHeights[i]=remainingHeights[i+1]+rowHeights[i];
+      let index=0,pageNo=1;
+      while(index<items.length){
+        const available=A4_H-M-y;
+        if(remainingHeights[index]+summaryHeight<=available){
+          y=drawItemRows(doc,items.slice(index),y,index);
+          index=items.length;
+          break;
+        }
+        let end=index,used=0;
+        // Leave the final item with its totals when they fit on a fresh page.
+        const freshY=M+continuationLayout(doc,ctx,pageNo+1).height+8+21;
+        const keepLastWithTotals=rowHeights.at(-1)+summaryHeight < A4_H-M-freshY;
+        while(end<items.length && used+rowHeights[end]<=available-16){
+          if(keepLastWithTotals && end===items.length-1)break;
+          used+=rowHeights[end++];
+        }
+        if(end===index && pageNo>1 && rowHeights[index]>available-16){
+          throw new Error(`Invoice item ${index+1} is too tall for a page. Shorten its description before printing.`);
+        }
+        if(end>index){y=drawItemRows(doc,items.slice(index,end),y,index);index=end;}
+        if(index>=items.length)break;
+        cellText(doc,"Continued on next page",M,y,W,16,{size:6.5,color:"#64748b",align:"right"});
         pageNo += 1;
         y = addContinuationPage(doc, ctx, pageNo);
         y = drawItemHeader(doc, y);
-        const max = isLastChunk ? Math.min(17, remaining) : Math.min(28, remaining);
-        y = drawItemRows(doc, items.slice(index, index + max), y, index);
-        index += max;
       }
-
-      const hsnCount = ctx.hsn.rows.length;
-      const totalsEstimate = 16 + 15 * (hsnCount + 2) + 42;
-      const termsEstimate = 100;
-      if (y + 25 + totalsEstimate + termsEstimate > A4_H - M) {
+      if (y + summaryHeight > A4_H - M) {
         pageNo += 1;
         y = addContinuationPage(doc, ctx, pageNo);
       }
-      y += 25;
+      y += 6;
       y = drawTotals(doc, ctx, y);
       drawTermsSignature(doc, ctx, y);
       drawRupioFooter(doc);

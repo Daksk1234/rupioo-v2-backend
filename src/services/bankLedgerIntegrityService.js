@@ -7,12 +7,6 @@ export const canonicalBankType = (type) => {
   return value === "BANK_STATEMENT_RECEIPT" ? "RECEIPT"
     : value === "BANK_STATEMENT_PAYMENT" ? "PAYMENT" : value;
 };
-export const bankStatementIdentity = (bank, row) => JSON.stringify([
-  clean(bank), new Date(row.date).toISOString().slice(0, 10),
-  clean(row.remarks).toUpperCase().replace(/[^A-Z0-9]+/g, " ").trim(),
-  Number(row.debit || 0).toFixed(2), Number(row.credit || 0).toFixed(2),
-  Number(row.rowNo || 0),
-]);
 export const bankLineIdentity = (row) => JSON.stringify([
   canonicalBankType(row.transactionType), clean(row.transactionId), clean(row.partyGlobalId),
   clean(row.accountCode), clean(row.ledgerId), clean(row.bankAccountId),
@@ -38,11 +32,6 @@ export async function inspectBankLedgerRows({ tenantKey, financialYear, rows }) 
   for(const row of receipts)if(!receiptMap.has(clean(row.receiptNo)))receiptMap.set(clean(row.receiptNo),row);
   for(const row of payments)if(!paymentMap.has(clean(row.paymentNo)))paymentMap.set(clean(row.paymentNo),row);
   const statementMap = new Map(statementRows.map((row) => [clean(row.transactionId), row]));
-  const firstTransactionByStatement = new Map();
-  for (const statement of statementRows) {
-    const identity = bankStatementIdentity(statement.bankAccountId, statement);
-    if (!firstTransactionByStatement.has(identity)) firstTransactionByStatement.set(identity, clean(statement.transactionId));
-  }
   const seen = new Set(), accepted = [], duplicateIds = [], orphanIds = [], inconsistentIds = [];
   for (const row of rows) {
     if (!bankTypes.has(clean(row.transactionType).toUpperCase())) { accepted.push(row); continue; }
@@ -55,10 +44,6 @@ export async function inspectBankLedgerRows({ tenantKey, financialYear, rows }) 
     const statement = statementMap.get(id);
     if (postedViaBank && (!statement || (clean(source.statementImportId) && clean(statement.importId) !== clean(source.statementImportId)))) {
       inconsistentIds.push(row._id); continue;
-    }
-    if (postedViaBank && statement
-      && firstTransactionByStatement.get(bankStatementIdentity(statement.bankAccountId, statement)) !== id) {
-      duplicateIds.push(row._id); continue;
     }
     const expectedParty = type === "RECEIPT" ? clean(source.customerGlobalId) : clean(source.partyGlobalId);
     const amount = Number(source.amount || 0);

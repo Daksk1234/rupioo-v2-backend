@@ -1,5 +1,6 @@
 import express from "express";
 import bcrypt from "bcryptjs";
+import multer from "multer";
 import { CompanyProfile, CompanyLedger, Group, Plan, PlatformPayment, User } from "../models/index.js";
 import { MailConnection } from "../models/mailConnection.model.js";
 import { requireAuth } from "../middleware/auth.js";
@@ -12,6 +13,8 @@ import { detectMailProvider, isValidEmail } from "../services/mail/providerDetec
 import { discoverFinancialYears, firstDataYear, normalizeYears, invalidateFinancialYearDiscovery } from "../services/financialYearDiscoveryService.js";
 import { prepareFinancialYears, removeEmptyFinancialYearDatabases } from "../services/companyFinancialYearManagement.js";
 import { validateCashOpening } from "../services/cashOpeningRules.js";
+import {updateInvoiceAsset,uploadInvoiceAsset} from "../services/invoiceAssetsService.js";
+import {COMPANY_ASSET_LIMIT} from "../services/storageService.js";
 
 const router = express.Router();
 router.use(requireAuth);
@@ -146,6 +149,28 @@ router.get("/", async (req, res) => {
   return ok(res, data);
 });
 
+router.patch("/invoice-assets",async(req,res)=>{
+  if (!assertSuperadmin(req,res)) return;
+  try {
+    const company=await updateInvoiceAsset({tenantKey:req.auth.tenantKey,field:req.body.field,fileId:req.body.fileId,remove:req.body.remove===true});
+    return ok(res,{company},"Invoice image saved");
+  } catch(error) {return fail(res,error.message,error.statusCode || 500);}
+});
+
+const invoiceImageUpload=multer({storage:multer.memoryStorage(),limits:{fileSize:COMPANY_ASSET_LIMIT,files:1}}).single("file");
+router.post("/invoice-assets",(req,res,next)=>{
+  if (!assertSuperadmin(req,res)) return;
+  invoiceImageUpload(req,res,error=>{
+    if (error) return fail(res,error.code==="LIMIT_FILE_SIZE" ? "Company logo and signature images must be 5 MB or smaller." : "Upload one PNG, JPEG or WebP image.",error.code==="LIMIT_FILE_SIZE" ? 413 : 400);
+    next();
+  });
+},async(req,res)=>{
+  try {
+    const company=await uploadInvoiceAsset({tenantKey:req.auth.tenantKey,field:req.body?.field,file:req.file,uploadedBy:req.auth.sub});
+    return ok(res,{company},"Invoice image uploaded and saved",201);
+  } catch(error) {return fail(res,error.message,error.statusCode || error.status || 500);}
+});
+
 router.put("/", async (req, res) => {
   if (!assertSuperadmin(req, res)) return;
 
@@ -193,7 +218,9 @@ router.put("/", async (req, res) => {
   user.mobile = clean(req.body.mobile ?? user.mobile);
   // Save only after FY deletion and all other editable fields pass validation.
 
-  for (const key of ["companyName", "tradeName", "mobile", "email", "registeredAddress", "pincode", "area", "city", "district", "state", "logoFileId", "signatureFileId", "invoiceTerms", "gpayNumber"]) {
+  // Invoice images are updated atomically through /invoice-assets. A stale
+  // profile form must never clear or restore an older upload reference.
+  for (const key of ["companyName", "tradeName", "mobile", "email", "registeredAddress", "pincode", "area", "city", "district", "state", "invoiceTerms", "gpayNumber"]) {
     if (req.body[key] !== undefined) company[key] = clean(req.body[key]);
   }
 

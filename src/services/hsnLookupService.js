@@ -1,3 +1,4 @@
+import {hsnRateOnDate} from "./hsnRateHistory.js";
 import { Hsn } from "../models/index.js";
 
 const CODE_FIELDS = [
@@ -122,7 +123,7 @@ const isInactive = (row) => {
   return status === "INACTIVE" || row?.active === false || row?.isActive === false;
 };
 
-export async function findHsnByCode(value) {
+export async function findHsnByCode(value, date) {
   const normalizedCode = normalizeHsnLookupCode(value);
   if (!normalizedCode) return null;
 
@@ -138,5 +139,5 @@ export async function findHsnByCode(value) {
   }
 
   if (!row || isInactive(row)) return null;
-  return normalizeHsnRecord(row, normalizedCode);
+  return hsnRateOnDate(normalizeHsnRecord(row, normalizedCode),date);
 }

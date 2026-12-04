@@ -1,3 +1,4 @@
+import {createDiscountPaymentRouter} from "./routes/discountPayments.js";
 import express from "express";
 import cors from "cors";
 import helmet from "helmet";
@@ -17,6 +18,7 @@ import customerRoutes from "./routes/customers.js";
 import productRoutes from "./routes/products.js";
 import leadRoutes from "./routes/leads.js";
 import targetRoutes from "./routes/targets.js";
+import promotionRoutes from './routes/promotions.js';
 import dashboardRoutes from "./routes/dashboard.js";
 import reportRoutes from "./routes/reports.js";
 import otpRoutes from "./routes/otp.js";
@@ -40,6 +42,7 @@ import chequeControlRoutes, { chequeMobileRouter } from "./routes/cheques.js";
 import { dmsCollectionHubRouter, mobileCollectionHubRouter } from "./routes/collectionHub.js";
 import collectionWorkflowRoutes from "./routes/collectionWorkflow.js";
 import profileRoutes from "./routes/profile.js";
+import {backupCompanyInvoiceAssets} from "./services/invoiceAssetsService.js";
 import documentAiRoutes from "./routes/documentAi.js";
 import migrationRoutes from "./routes/migration.js";
 import storageRoutes from "./routes/storage.js";
@@ -99,6 +102,7 @@ app.get("/health", (_req, res) =>
 app.get("/api/health", (_req, res) =>
   res.json({ ok: true, service: "rupioo-global-v2", collectorWorkflowVersion:COLLECTOR_WORKFLOW_VERSION, time: new Date() }),
 );
+app.use("/api/discount-payments",createDiscountPaymentRouter());
 app.use("/api/auth", authRoutes);
 app.use("/api/registration", registrationRoutes);
 app.use("/api/profile", optionalAuth, profileRoutes);
@@ -180,6 +184,7 @@ app.use("/api/customers", customerRoutes);
 app.use("/api/products", productRoutes);
 app.use("/api/leads", leadRoutes);
 app.use("/api/targets", targetRoutes);
+app.use('/api/promotions',promotionRoutes);
 app.use("/api/dashboard", dashboardRoutes);
 app.use("/api/reports", reportRoutes);
 app.use("/api/otp", otpRoutes);
@@ -201,6 +206,12 @@ app.use("/api/modules", genericRoutes);
 // preserves buyer-edited quantities while refreshing AI-owned recommendations.
 startPurchaseAiAutomation();
 startWarehouseClosingScheduler();
+
+// Protect existing image references as well as new uploads, without requiring
+// the owner to revisit Profile before a local upload volume is replaced.
+backupCompanyInvoiceAssets().then(({checked,unavailable})=>{
+  if (checked) console.log(`[invoice assets] Checked ${checked} saved images; ${unavailable} unavailable.`);
+}).catch(error=>console.warn("[invoice assets] Database backup scan failed:",error.message));
 
 app.use(errorHandler);
 app.listen(env.port, () =>

@@ -84,28 +84,14 @@ export async function reassignOpenLeadsForPincodes(tenantKey, rawPincodes = [], 
   if (!pincodes.length) return { matched: 0, reassigned: 0, unassigned: 0 };
   const plan = await buildLeadAssignmentPlan(tenantKey, pincodes);
   const leads = await Lead.find({ tenantKey, pincode: { $in: pincodes }, stage: { $in: OPEN_STAGES } }).sort({ createdAt: 1 });
-  let reassigned = 0, unassigned = 0;
-  for (const lead of leads) {
-    const assignee = takeLeadAssignee(plan, lead.pincode);
-    const nextId = assignee ? String(assignee._id) : "";
-    if (String(lead.assignedUserId || "") !== nextId) {
-      lead.assignmentHistory = lead.assignmentHistory || [];
-      lead.assignmentHistory.push({
-        fromUserId: String(lead.assignedUserId || ""),
-        toUserId: nextId,
-        at: new Date(),
-        by: actorId,
-        reason: "PINCODE_REALLOCATION",
-      });
-      lead.assignedUserId = nextId;
-      lead.assignedAt = nextId ? new Date() : undefined;
-      lead.assignmentMode = nextId ? "AUTO_PINCODE" : "UNASSIGNED";
-      if (lead.stage === "NEW" && nextId) lead.stage = "ASSIGNED";
-      await lead.save();
-      reassigned += 1;
-    }
-    if (!nextId) unassigned += 1;
+  let reassigned = 0, unassigned = 0;const operations=[];
+  for(const lead of leads){
+    const assignee=takeLeadAssignee(plan,lead.pincode),nextId=assignee?String(assignee._id):"";
+    if(String(lead.assignedUserId||"")!==nextId){const now=new Date();operations.push({updateOne:{filter:{_id:lead._id,tenantKey,stage:{$in:OPEN_STAGES}},update:{$set:{assignedUserId:nextId,assignedAt:nextId?now:null,assignmentMode:nextId?"AUTO_PINCODE":"UNASSIGNED",...(lead.stage==="NEW"&&nextId?{stage:"ASSIGNED"}:{})},$push:{assignmentHistory:{fromUserId:String(lead.assignedUserId||""),toUserId:nextId,at:now,by:actorId,reason:"PINCODE_REALLOCATION"}}}}});reassigned++;}
+    if(!nextId)unassigned++;
   }
+  if(operations.length)await Lead.bulkWrite(operations,{ordered:false});
+
   return { matched: leads.length, reassigned, unassigned };
 }
 

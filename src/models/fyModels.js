@@ -30,12 +30,17 @@ export function fyModels(db) {
   const invoiceItemSchema = new Schema({
     productId: String, sku: String, nameSnapshot: String, hsnSnapshot: String, qty: Number, unit: String,
     packingUnit: String, qtyInBag: Number, grossQty: Number, mrpSnapshot: Number, gradeDiscountPct: Number,
-    landedCostSnapshot: Number, averagePurchasePriceSnapshot: Number, rate: Number, discountPct: Number, effectiveRate: Number, taxable: Number,
+    warehouseId: String, warehouseNameSnapshot: String, landedRateOverride: Number, netTax: Number,
+    landedCostSnapshot: Number, averagePurchasePriceSnapshot: Number, basicRate: Number, rate: Number, discountPct: Number, effectiveRate: Number, taxable: Number,
     // Purchase invoices keep the entered/basic taxable separately from the net value
     // after bill-level Discount + Charges.  This prevents edit/list/stock costing
     // from confusing the raw Basic Total with the actual taxable purchase value.
     netRate: Number, netTaxable: Number, billDiscountShare: Number, billChargeShare: Number,
     gstRateSnapshot: Number, cgst: Number, sgst: Number, igst: Number, tax: Number, lineTotal: Number, profitPct: Number, marginColor: String
+  }, { _id: false });
+
+  const purchaseAdjustmentSchema = new Schema({
+    id: String, masterId: String, type: String, title: String, method: String, value: Number, applied: Number
   }, { _id: false });
 
   const salesInvoiceSchema = new Schema({
@@ -52,7 +57,14 @@ export function fyModels(db) {
     voidedInvoiceNo: { type: String, default: "" }, voidedAt: Date, // preserve the original number of safely recycled test invoices
     date: { type: Date, index: true },
     customerGlobalId: { type: String, index: true }, customerNameSnapshot: String, gstinSnapshot: String, addressSnapshot: String,
-    items: [invoiceItemSchema], subtotal: Number, billDiscount: Number, otherCharges: Number, taxableTotal: Number, taxTotal: Number, roundOff: Number, grandTotal: Number, grossProfit: Number, grossMarginPct: Number,
+    cashDiscountVerificationId: String, cashDiscountPayment: Schema.Types.Mixed, appliedPromotionRewards: [Schema.Types.Mixed], promotionPricingFingerprint: String,
+    chargeOptions: {
+      cd: {type: Boolean, default: false},
+      quantityDiscount: {type: Boolean, default: false},
+      monthlyDiscount: {type: Boolean, default: false},
+      other: {type: Boolean, default: false},
+    },
+    items: [invoiceItemSchema], adjustments: [purchaseAdjustmentSchema], subtotal: Number, billDiscount: Number, manualBillDiscount: Number, variableDiscountTotal: Number, appliedVariableDiscounts: [Schema.Types.Mixed], otherCharges: Number, taxableTotal: Number, taxTotal: Number, roundOff: Number, grandTotal: Number, grossProfit: Number, grossMarginPct: Number,
     // DIRECT invoices stay independent from the order workflow. ORDER invoices are linked back to SalesOrder.
     billingMode: { type: String, enum: ["DIRECT", "ORDER"], default: "DIRECT", index: true },
     sourceOrderId: { type: String, index: true },
@@ -63,6 +75,7 @@ export function fyModels(db) {
     },
     transportAssignment: {
       mode: { type:String, default:"LOCAL" }, matchType:String, firmCitySnapshot:String, customerCitySnapshot:String, transporterId:String, globalTransporterId:String, transporterNameSnapshot:String,
+      transporterAddressSnapshot:String, transporterMobileSnapshot:String,
       bookingStationId:String, bookingStationNameSnapshot:String, bookingStationAddressSnapshot:String, bookingStationCitySnapshot:String, bookingStationPincodeSnapshot:String,
       deliveryStationId:String, deliveryStationNameSnapshot:String, deliveryStationAddressSnapshot:String, deliveryStationCitySnapshot:String, deliveryStationPincodeSnapshot:String, serviceAreaSnapshot:String
     },
@@ -100,13 +113,10 @@ export function fyModels(db) {
   // Fast customer activity reports (Dead Party / last purchase / 3-month activity).
   salesInvoiceSchema.index({ tenantKey: 1, financialYear: 1, status: 1, customerGlobalId: 1, date: -1 });
 
-  const purchaseAdjustmentSchema = new Schema({
-    id: String, masterId: String, type: String, title: String, method: String, value: Number, applied: Number
-  }, { _id: false });
-
   const purchaseInvoiceSchema = new Schema({
     tenantKey: { type: String, index: true }, financialYear: { type: String, index: true }, invoiceNo: { type:String, index:true }, date: { type: Date, index: true },
     supplierGlobalId: String, supplierNameSnapshot: String, supplierGstinSnapshot: String, purchaseType: String,
+    gstType: String, regionType: String, companyGstinSnapshot: String, companyStateCode: String, supplierStateCode: String, cgstTotal: Number, sgstTotal: Number, igstTotal: Number,
     items: [invoiceItemSchema], adjustments: [purchaseAdjustmentSchema], subtotal: Number, billDiscount: Number, otherCharges: Number, taxableTotal: Number, taxTotal: Number, roundOff: Number, grandTotal: Number,
     landedCharges: Number, transportationCost: Number, labourCost: Number, localFreight: Number, miscellaneousCost: Number, landedTax: Number, landedExpensePercentage: Number, maxGstPercentage: Number,
     // DIRECT keeps urgent/cash purchase invoices independent. PO links the smart procurement workflow.
@@ -309,6 +319,8 @@ export function fyModels(db) {
     transactionType:String, transactionId:String, postingFingerprint:String, detectionSource:String, matchConfidence:Number, candidateCount:Number, submittedAt:Date,
     classification:{type:String,default:"DRAFT",index:true}, createdBy:String, createdByNameSnapshot:String, submittedBy:String, submittedByNameSnapshot:String, error:String
   },{timestamps:true});
+  // These identities belong to saved rows, never transaction contents. Identical
+  // bank lines in the same file or subsequent uploads remain independent rows.
   bankStatementRowSchema.index({tenantKey:1,financialYear:1,bankAccountId:1,fingerprint:1},{unique:true});
   bankStatementRowSchema.index(
     { tenantKey:1, financialYear:1, bankAccountId:1, postingFingerprint:1 },
@@ -322,7 +334,7 @@ export function fyModels(db) {
   const salesOrderItemSchema = new Schema({
     productId: { type: String, index: true }, sku: String, nameSnapshot: String, hsnSnapshot: String,
     qty: Number, unit: String, packingUnit: String, qtyInBag: Number, listRate: Number,
-    rate: Number, gradeDiscountPct: Number, discountPct: Number, taxable: Number, gstRateSnapshot: Number, tax: Number, lineTotal: Number,
+    rate: Number, gradeDiscountPct: Number, discountPct: Number, variableDiscountShare: Number, taxable: Number, gstRateSnapshot: Number, tax: Number, lineTotal: Number,
     // `gradeDiscountPct` has no default: old orders stored grade in discountPct.
     // Order lifecycle quantities. qty remains the immutable ordered quantity.
     reservedQty: { type: Number, default: 0 },
@@ -349,12 +361,12 @@ export function fyModels(db) {
     // Legacy/single-warehouse snapshot plus product-level routing in items[].
     warehouseId: { type: String, index: true }, warehouseNameSnapshot: String,
     mainWarehouseId: { type: String, index: true },
-    source: { type: String, enum: ["MANUAL", "REPEAT", "SUGGESTED"], default: "MANUAL", index: true },
+    source: { type: String, enum: ["MANUAL", "REPEAT", "SUGGESTED", "WEB"], default: "MANUAL", index: true },
     repeatFromOrderNo: String, repeatFromInvoiceNo: String, items: [salesOrderItemSchema],
-    subtotal: Number, discountTotal: Number, taxTotal: Number, grandTotal: Number, remarks: String,
+    subtotal: Number, discountTotal: Number, variableDiscountTotal: Number, appliedVariableDiscounts: [Schema.Types.Mixed], taxTotal: Number, grandTotal: Number, remarks: String,
     // How the order entered the system. Direct cash/walk-in invoices do not create
     // SalesOrder rows and therefore remain completely independent of this workflow.
-    orderChannel: { type: String, enum: ["DMS", "CUSTOMER", "SALESPERSON_ON_BEHALF"], default: "DMS", index: true },
+    orderChannel: { type: String, enum: ["DMS", "DMS_WEB", "CUSTOMER", "SALESPERSON_ON_BEHALF"], default: "DMS", index: true },
     customerOtpRequired: { type: Boolean, default: false },
     customerOtpVerifiedAt: Date,
     customerOtpId: String,

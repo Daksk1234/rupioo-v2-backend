@@ -1,3 +1,4 @@
+import {buildInvoiceTaxSummary, allocateMoney} from "./invoiceMath.js";
 import { financialModels } from "./accountingService.js";
 import { CompanyProfile, CustomerLink, GenericRecord } from "../models/index.js";
 
@@ -80,39 +81,20 @@ function isInterState({ company, party, explicitGstType = "" }) {
   return Boolean(companyState && partyState && companyState !== partyState);
 }
 
+function invoiceTaxSummary(inv, interState) {
+  const items = (inv.items || []).map((item, index) => ({...item, productId:item.productId || `report-${index}`}));
+  const gstType = inv.gstType || (interState ? "IGST" : "CGST_SGST");
+  return buildInvoiceTaxSummary(items, inv.billDiscount, inv.otherCharges, gstType);
+}
+
 function allocateByRate(inv, interState) {
-  const items = Array.isArray(inv?.items) ? inv.items : [];
-  const subtotal = r2(items.reduce((s, x) => s + Math.max(0, N(x?.taxable)), 0));
-  const discount = Math.min(subtotal, Math.max(0, N(inv?.billDiscount)));
-  const charges = Math.max(0, N(inv?.otherCharges));
-  let maxRate = 0;
   const groups = new Map();
-  for (const it of items) {
-    const rate = Math.max(0, N(it?.gstRateSnapshot));
-    const base = Math.max(0, N(it?.taxable));
-    maxRate = Math.max(maxRate, rate);
-    const share = subtotal > 0 ? base / subtotal : 0;
-    const taxable = r2(Math.max(0, base - discount * share));
-    const key = String(rate);
-    const row = groups.get(key) || { rate, taxable: 0, cgst: 0, sgst: 0, igst: 0 };
-    row.taxable = r2(row.taxable + taxable);
-    groups.set(key, row);
+  for (const item of invoiceTaxSummary(inv, interState).rows) {
+    const row = groups.get(item.rate) || {rate:item.rate, taxable:0, cgst:0, sgst:0, igst:0};
+    for (const key of ["taxable", "cgst", "sgst", "igst"]) row[key] = r2(row[key] + item[key]);
+    groups.set(item.rate, row);
   }
-  if (charges > 0) {
-    const key = String(maxRate);
-    const row = groups.get(key) || { rate: maxRate, taxable: 0, cgst: 0, sgst: 0, igst: 0 };
-    row.taxable = r2(row.taxable + charges);
-    groups.set(key, row);
-  }
-  for (const row of groups.values()) {
-    const tax = r2(row.taxable * row.rate / 100);
-    if (interState) row.igst = tax;
-    else {
-      row.cgst = r2(tax / 2);
-      row.sgst = r2(tax - row.cgst);
-    }
-  }
-  return Array.from(groups.values()).sort((a, b) => a.rate - b.rate);
+  return [...groups.values()].sort((a,b)=>a.rate-b.rate);
 }
 
 function invoiceTotalsFromRateGroups(groups = [], inv = {}) {
@@ -229,24 +211,33 @@ export async function buildGstr3b({ tenantKey, financialYear, startDate, endDate
 }
 
 function hsnBucketForInvoice(inv, party, company, side = "sales") {
-  const inter = side === "sales" ? isInterState({ company, party, explicitGstType:inv.gstType }) : isInterState({ company, party });
-  const items = Array.isArray(inv.items) ? inv.items : [];
-  const subtotal = r2(items.reduce((s,x)=>s+Math.max(0,N(x.taxable)),0));
-  const discount = Math.min(subtotal,Math.max(0,N(inv.billDiscount)));
-  const map = new Map();
-  let maxRate=0;
-  for (const it of items) {
-    const rate=Math.max(0,N(it.gstRateSnapshot)),base=Math.max(0,N(it.taxable)); maxRate=Math.max(maxRate,rate);
-    const adjusted=r2(Math.max(0,base-(subtotal>0?discount*(base/subtotal):0)));
-    const tax=r2(adjusted*rate/100); const hsn=text(it.hsnSnapshot)||"-",uqc=text(it.unit)||"",key=`${hsn}|${rate}|${uqc}`;
-    const row=map.get(key)||{HSN_Code:hsn,Product_Desc:text(it.nameSnapshot),uqc,gstPercentage:rate,qty:0,taxableAmount:0,cgstAmt:0,sgstAmt:0,igstAmt:0,cessAmount:0,grandTotal:0};
-    row.qty=r2(row.qty+N(it.qty)); row.taxableAmount=r2(row.taxableAmount+adjusted);
-    if(inter) row.igstAmt=r2(row.igstAmt+tax); else {const c=r2(tax/2);row.cgstAmt=r2(row.cgstAmt+c);row.sgstAmt=r2(row.sgstAmt+(tax-c));}
-    row.grandTotal=r2(row.taxableAmount+row.cgstAmt+row.sgstAmt+row.igstAmt); map.set(key,row);
+  const inter = isInterState({company, party, explicitGstType:inv.gstType});
+  const summary = invoiceTaxSummary(inv, inter);
+  const rows = [];
+  for (const group of summary.rows) {
+    const units = new Map();
+    if (group.isCharge) {
+      units.set("", {hsn:group.hsn, description:"OTHER CHARGES", uqc:"", qty:0, base:group.taxable});
+    } else {
+      for (const item of inv.items || []) {
+        const rate = upper(inv.gstType) === "NONE" ? 0 : Math.max(0,N(item.gstRateSnapshot));
+        if ((text(item.hsnSnapshot) || "NA") !== group.hsn || rate !== group.rate) continue;
+        const uqc = text(item.unit);
+        const unit = units.get(uqc) || {hsn:text(item.hsnSnapshot)||"-", description:text(item.nameSnapshot), uqc, qty:0, base:0};
+        unit.qty = r2(unit.qty + N(item.qty));
+        unit.base = r2(unit.base + Math.max(0,N(item.taxable)));
+        units.set(uqc, unit);
+      }
+    }
+    const entries = [...units.values()], weights = entries.map(row=>row.base);
+    const taxable = allocateMoney(group.taxable, weights), cgst = allocateMoney(group.cgst, weights),
+      sgst = allocateMoney(group.sgst, weights), igst = allocateMoney(group.igst, weights);
+    entries.forEach((unit,index)=>rows.push({HSN_Code:unit.hsn, Product_Desc:unit.description, uqc:unit.uqc,
+      gstPercentage:group.rate, qty:unit.qty, taxableAmount:taxable[index], cgstAmt:cgst[index],
+      sgstAmt:sgst[index], igstAmt:igst[index], cessAmount:0,
+      grandTotal:r2(taxable[index]+cgst[index]+sgst[index]+igst[index])}));
   }
-  const charges=Math.max(0,N(inv.otherCharges));
-  if(charges>0){const key=`CHARGES|${maxRate}|`;const tax=r2(charges*maxRate/100);const row={HSN_Code:`CHARGES @ ${r2(maxRate)}%`,Product_Desc:"OTHER CHARGES",uqc:"",gstPercentage:maxRate,qty:0,taxableAmount:r2(charges),cgstAmt:0,sgstAmt:0,igstAmt:0,cessAmount:0,grandTotal:0};if(inter)row.igstAmt=tax;else{row.cgstAmt=r2(tax/2);row.sgstAmt=r2(tax-row.cgstAmt);}row.grandTotal=r2(charges+tax);map.set(key,row);}
-  return Array.from(map.values());
+  return rows;
 }
 
 export async function buildHsnReport({ tenantKey, financialYear, startDate, endDate, reportContext }) {

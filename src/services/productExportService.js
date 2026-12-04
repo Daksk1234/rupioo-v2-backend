@@ -11,7 +11,7 @@ export function productListFilter(tenantKey, query = {}) {
   if (query.status) filter.status = query.status;
   if (query.category) filter.category = query.category;
   const search = String(query.q || "").trim();
-  if (search) filter.$or = ["name", "sku", "category", "hsnCode", "hsnDescription", "barcode"]
+  if (search) filter.$or = ["name", "sku", "category", "subCategory", "hsnCode", "hsnDescription", "barcode"]
     .map(key => ({[key]: new RegExp(search, "i")}));
   return filter;
 }

@@ -22,10 +22,7 @@ import {
   resolveColumns,
   valueFor,
 } from "../utils/bulkSpreadsheet.js";
-import {
-  searchTaxpayer,
-  getReturnFilingStatus,
-} from "../services/gstService.js";
+import {lookupCustomerGst} from "../services/customerGstLookupService.js";
 import { customerHealth } from "../services/healthService.js";
 import { syncCustomerLedger } from "../services/companyAccountingService.js";
 import {
@@ -43,6 +40,8 @@ import {
 } from "../services/transporterAssignmentService.js";
 import { isSystemCashRecord } from "../services/systemCashAccountService.js";
 import { matchCustomerTransporters } from "../services/customerTransporterMatchingService.js";
+import {customerRegistryProfile} from "../services/customerRegistryProfile.js";
+import {customerGstin, customerGlobalProfile, customerIdentityFilter} from "../utils/customerGstin.js";
 
 const router = express.Router();
 router.use(requireAuth);
@@ -250,17 +249,6 @@ async function validateCustomerTransportAssignment({ tenantKey, link }) {
   const locality = await resolveCustomerDeliveryMode({ tenantKey, customer: link });
   link.regionType = locality.mode;
 
-  // Local customers can be saved without a transporter. Outside-city customers
-  // must first have at least one transporter service area configured in the
-  // Transporter List; there is no manual customer-level override anymore.
-  if (locality.requiresTransport && !link.assignedTransporters.length) {
-    throw Object.assign(
-      new Error(
-        `No transporter in Transporter List serves ${billing.pincode || locality.customerCity || "this customer"}. Add the service pincode/city to a transporter first.`,
-      ),
-      { statusCode: 400 },
-    );
-  }
 
   return {
     ...locality,
@@ -521,10 +509,22 @@ function normaliseAddresses(body = {}) {
 async function applyGlobalIdentityChanges(globalId, changes = {}) {
   const global = await findGlobalCustomerByRef(globalId);
   if (!global) return null;
-  if (changes.legalName) global.legalName = cleanText(changes.legalName);
-  if (changes.tradeName !== undefined)
+  const selectedGstin = upper(changes.gstin);
+  const selected = (global.gstins || []).find(row => row.value === selectedGstin);
+  if (selectedGstin) {
+    customerIdentityFilter({gstin:selectedGstin});
+    if (!selected) {
+      const existing = await GlobalCustomer.findOne({"gstins.value":selectedGstin});
+      if (existing && String(existing._id) !== String(global._id)) throw Object.assign(new Error("This GSTIN belongs to a separate registry customer. It cannot be merged into another party."),{status:409,statusCode:409});
+    }
+  }
+  // A form save must not replace a fetched registration's public identity,
+  // or copy a secondary registration's name onto the first registration.
+  const editSharedProfile = !selected?.profile && (!selectedGstin || !global.gstins?.length || global.gstins[0].value === selectedGstin);
+  if (editSharedProfile && changes.legalName) global.legalName = cleanText(changes.legalName);
+  if (editSharedProfile && changes.tradeName !== undefined)
     global.tradeName = cleanText(changes.tradeName);
-  if (changes.registeredAddress !== undefined)
+  if (editSharedProfile && changes.registeredAddress !== undefined)
     global.registeredAddress = cleanText(changes.registeredAddress);
   if (changes.pan) global.pan = upper(changes.pan);
   if (changes.aadhaar) {
@@ -549,6 +549,7 @@ async function upsertCustomerIdentity({
   actorId,
   actorRole = "",
   allowIncomplete = false,
+  fromBulk = false,
 }) {
   const gstin = upper(body.gstin),
     pan = upper(body.pan || body.ownerPan),
@@ -561,11 +562,8 @@ async function upsertCustomerIdentity({
       new Error("GSTIN, PAN or Aadhaar is required for global identity"),
       { statusCode: 400 },
     );
-  const clauses = [];
-  if (gstin) clauses.push({ "gstins.value": gstin });
-  if (pan) clauses.push({ pan });
-  if (aadhaar) clauses.push({ aadhaarHash: hashAadhaar(aadhaar) });
-  let global = await GlobalCustomer.findOne({ $or: clauses });
+  let global = await GlobalCustomer.findOne(customerIdentityFilter({gstin,pan,aadhaarHash:aadhaar ? hashAadhaar(aadhaar) : ""}));
+  if(fromBulk && global && await CustomerLink.exists({tenantKey,globalCustomerId:global.hiddenId,$or:[{systemManaged:true},{systemKey:"CASH"}]}))throw Object.assign(new Error("System-created customers cannot be changed through bulk upload"),{statusCode:409});
   if (!global) {
     global = new GlobalCustomer({
       hiddenId: makeId("GC"),
@@ -599,13 +597,16 @@ async function upsertCustomerIdentity({
       global.emails.push({ value: email, verified: false, primary: false });
     if (!global.linkedTenants.some((x) => x.tenantKey === tenantKey))
       global.linkedTenants.push({ tenantKey, linkedAt: new Date() });
-    if (legalName) global.legalName = legalName;
-    if (body.tradeName) global.tradeName = cleanText(body.tradeName);
-    if (body.registeredAddress || body.address)
+    const editSharedProfile = !global.gstins?.[0]?.profile && (!gstin || global.gstins?.[0]?.value === gstin);
+    if (editSharedProfile && legalName) global.legalName = legalName;
+    if (editSharedProfile && body.tradeName) global.tradeName = cleanText(body.tradeName);
+    if (editSharedProfile && (body.registeredAddress || body.address))
       global.registeredAddress = cleanText(
         body.registeredAddress || body.address,
       );
   }
+  if (!global.gstins?.[0]?.profile && (!gstin || global.gstins?.[0]?.value === gstin))
+    global.registryDetails={...(global.registryDetails||{}),...customerRegistryProfile(body)};
   await global.save();
 
   const requested = normaliseTerms(body);
@@ -640,6 +641,7 @@ async function upsertCustomerIdentity({
   link.localName = legalName || link.localName || global.legalName;
   link.displayIdentifier =
     displayId({ gstin, pan, aadhaar }) || link.displayIdentifier;
+  if (gstin) link.gstin = gstin;
   await applyPreviousDmsCustomerFields(link, body, { allowIncomplete });
   const assignmentPincode = cleanText(
     body.pincode || addresses?.[0]?.pincode || link.addresses?.[0]?.pincode,
@@ -870,7 +872,8 @@ async function enrichedItems(filter, { page = 1, limit = 50 } = {}) {
         // cached on CustomerLink after the grade master has been edited.
         gradeName: grade?.name || "",
         gradeDiscountPct: liveGradeDiscountPct,
-        global: gm.get(String(x.globalCustomerId)) || null,
+        gstin: customerGstin(x, gm.get(String(x.globalCustomerId)) || {}),
+        global: customerGlobalProfile(x, gm.get(String(x.globalCustomerId))),
         salespersonDetails: um.get(String(x.salespersonId || "")) || null,
         assignedTransportDetails: x.assignedTransport
           ? {
@@ -969,7 +972,7 @@ async function deactivateCustomerLinks(
     links,
   );
   for (const link of links) {
-    if (isSystemCashRecord(link))
+    if (link.systemManaged === true || isSystemCashRecord(link))
       protectedIds.add(String(link.globalCustomerId || ""));
   }
   const deletableIds = links
@@ -1097,10 +1100,9 @@ const customerDownloadColumns = [
   { key: "graceDays", label: "Grace Days" },
   { key: "assignedTransport", label: "Assigned Transport" },
   { key: "serviceArea", label: "Service Area" },
-  { key: "salespersonId", label: "Salesperson ID" },
+  { key: "salespersonId", label: "Salesperson" },
   { key: "gradeCode", label: "Customer Grade" },
   { key: "gradeDiscountPct", label: "Grade Discount %" },
-  { key: "priceList", label: "Price List" },
   { key: "openingBalance", label: "Opening Balance" },
   { key: "openingBalanceType", label: "Balance Type" },
   { key: "financialYear", label: "Opening Financial Year" },
@@ -1137,6 +1139,47 @@ function makeTemplateWorkbook(columns, rows, sheetName) {
   return XLSX.write(wb, { type: "buffer", bookType: "xlsx" });
 }
 
+router.post("/assignment-list.xlsx", async (req, res) => {
+  const ids = req.body?.ids;
+  if (!Array.isArray(ids) || !ids.length || ids.some(id => typeof id !== "string" || !id.trim()))
+    return fail(res, "Provide the customer IDs to download", 400);
+  try {
+    const filter = {
+      tenantKey: req.auth.tenantKey,
+      globalCustomerId: { $in: [...new Set(ids)] },
+      status: { $ne: "DEACTIVATED" },
+      ...(req.body.includeAssigned === true ? {} : { salespersonId: { $in: ["", null] } }),
+    };
+    await customerHierarchyFilter(req, filter);
+    const records = [];
+    for (let page = 1; ; page++) {
+      const batch = await enrichedItems(filter, { page, limit: 200 });
+      records.push(...batch.items);
+      if (!batch.items.length || records.length >= batch.total) break;
+    }
+    const rows = records.map(record => {
+      const address = (record.addresses || []).find(a => upper(a.type) === "BILLING") || record.addresses?.[0] || {};
+      return {
+        customer: record.companyName || record.localName || record.global?.tradeName || record.global?.legalName || "Customer",
+        pincode: address.pincode || "",
+        location: [address.area, address.city, address.district, address.state].filter(Boolean).join(", "),
+        salesperson: record.salespersonDetails?.name || "",
+      };
+    });
+    const buffer = makeTemplateWorkbook([
+      { key: "customer", label: "Customer" },
+      { key: "pincode", label: "Pincode", text: true },
+      { key: "location", label: "Location" },
+      { key: "salesperson", label: "Current Salesperson" },
+    ], rows, "Customer Assignments");
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    res.setHeader("Content-Disposition", `attachment; filename="${req.body.includeAssigned === true ? "customer-assignment-list" : "unassigned-customers"}-${new Date().toISOString().slice(0, 10)}.xlsx"`);
+    return res.send(buffer);
+  } catch (error) {
+    return fail(res, error.message || "Unable to download customer list", 500);
+  }
+});
+
 router.get("/export-data.xlsx", async (req, res) => {
   if (String(req.auth?.role || "").toUpperCase() !== "SUPERADMIN")
     return fail(res, "Superadmin access required", 403);
@@ -1167,7 +1210,7 @@ router.get("/export-data.xlsx", async (req, res) => {
       return {
         legalName: g.legalName || r.localName || "",
         tradeName: g.tradeName || "",
-        gstin: firstCustomerValue(g.gstins),
+        gstin: customerGstin(r,g),
         pan: g.pan || "",
         partyType: r.partyType || "",
         registrationType: r.registrationType || "",
@@ -1194,10 +1237,10 @@ router.get("/export-data.xlsx", async (req, res) => {
         creditDays: r.creditDays ?? "",
         creditLimit: r.creditLimit ?? "",
         graceDays: r.graceDays ?? "",
-        assignedTransport: r.assignedTransport || "",
+        assignedTransport: r.assignedTransportDetails?.transporter?.name || (r.assignedTransporters || []).map(t=>t.transporterName).filter(Boolean).join("; "),
         serviceArea: r.serviceArea || "",
-        salespersonId: r.salespersonId || "",
-        gradeCode: r.gradeCode || "",
+        salespersonId: r.salespersonDetails?.name || "",
+        gradeCode: r.gradeName || "",
         gradeDiscountPct: r.gradeDiscountPct ?? "",
         priceList: r.priceList || "",
         openingBalance: r.accountingProfile?.openingBalance ?? "",
@@ -1249,11 +1292,7 @@ router.post("/resolve", async (req, res) => {
   const { gstin, pan, aadhaar } = req.body;
   if (!gstin && !pan && !aadhaar)
     return fail(res, "GSTIN, PAN or Aadhaar is required");
-  const clauses = [];
-  if (gstin) clauses.push({ "gstins.value": upper(gstin) });
-  if (pan) clauses.push({ pan: upper(pan) });
-  if (aadhaar) clauses.push({ aadhaarHash: hashAadhaar(aadhaar) });
-  const customer = await GlobalCustomer.findOne({ $or: clauses })
+  const customer = await GlobalCustomer.findOne(customerIdentityFilter({gstin,pan,aadhaarHash:aadhaar ? hashAadhaar(aadhaar) : ""}))
     .select("-aadhaarHash")
     .lean();
   return ok(res, { found: Boolean(customer), customer });
@@ -1261,6 +1300,15 @@ router.post("/resolve", async (req, res) => {
 
 router.post("/", async (req, res) => {
   try {
+    if(req.body.sourceLeadId){
+      const source=cleanText(req.body.sourceLeadId),lead=await Lead.findOne({tenantKey:req.auth.tenantKey,...(objectIdText(source)?{$or:[{_id:source},{leadId:source}]}:{leadId:source})});
+      if(!lead)return fail(res,"Source lead not found",404);
+      if(["CUSTOMER","REJECTED","CANCELLED","DELETED","PENDING_VERIFICATION"].includes(lead.stage))return fail(res,"This lead cannot start another customer conversion",409);
+      const visibility=await hierarchyVisibilityForUser(req.auth);
+      if(!visibility.unrestricted&&!(visibility.userIds||[]).includes(String(lead.assignedUserId))&&String(lead.assignedUserId)!==String(req.auth.sub))return fail(res,"Lead is outside your assigned territory",403);
+      req.body.sourceLeadId=lead.leadId;
+    }
+
     const result = await upsertCustomerIdentity({
       tenantKey: req.auth.tenantKey,
       body: req.body,
@@ -1690,6 +1738,7 @@ router.post("/bulk-commit", async (req, res) => {
         body,
         actorId: req.auth.sub,
         actorRole: req.auth.role,
+        fromBulk:true,
         allowIncomplete: true,
       });
       result.created ? inserted++ : updated++;
@@ -1750,6 +1799,7 @@ router.post("/bulk-upload", upload.single("file"), async (req, res) => {
         body,
         actorId: req.auth.sub,
         actorRole: req.auth.role,
+        fromBulk:true,
       });
       result.created ? inserted++ : updated++;
     } catch (e) {
@@ -1975,7 +2025,7 @@ router.get("/:globalId/360", async (req, res) => {
       lastReceipt,
     };
   }
-  return ok(res, { global, company: link, financial });
+  return ok(res, { global:customerGlobalProfile(link,global), company:{...link,gstin:customerGstin(link,global)}, financial });
 });
 
 router.get("/:globalId", async (req, res) => {
@@ -1986,9 +2036,11 @@ router.get("/:globalId", async (req, res) => {
   if (!pair.global || !pair.link) return fail(res, "Customer not found", 404);
   if (!(await canSeeCustomer(req, pair.link)))
     return fail(res, "Customer is outside your department hierarchy", 403);
-  const global = pair.global.toObject ? pair.global.toObject() : pair.global;
+  const rawGlobal = pair.global.toObject ? pair.global.toObject() : pair.global;
+  const company = pair.link.toObject ? pair.link.toObject() : {...pair.link};
+  const global = customerGlobalProfile(company,rawGlobal);
   delete global.aadhaarHash;
-  return ok(res, { global, company: pair.link });
+  return ok(res, { global, company:{...company,gstin:customerGstin(company,global)} });
 });
 
 const saveCustomerListFields = async (req, res) => {
@@ -2245,6 +2297,7 @@ router.put("/:globalId", async (req, res) => {
   const link = pair.link;
   const global = pair.global;
   if (!link) return fail(res, "Customer relationship not found", 404);
+  if (req.body.gstin) customerIdentityFilter({gstin:req.body.gstin});
   if (isSystemCashRecord(link))
     return fail(
       res,
@@ -2357,6 +2410,11 @@ router.put("/:globalId", async (req, res) => {
     }
     if (Object.keys(identity).length)
       await applyGlobalIdentityChanges(link.globalCustomerId, identity);
+    if (identity.gstin) {
+      link.gstin = upper(identity.gstin);
+      link.displayIdentifier = link.gstin;
+    }
+    if (identity.legalName) link.localName = cleanText(identity.legalName);
     Object.assign(link, sensitive);
     if (link.paymentType === "CASH") {
       link.creditDays = 0;
@@ -2395,6 +2453,11 @@ router.post("/:globalId/assign-salesperson", async (req, res) => {
       "CASH is a system-managed party and cannot be assigned",
       409,
     );
+  if (upper(link.partyType) === "CREDITOR") {
+    link.salespersonId = "";
+    await link.save();
+    return ok(res, {globalCustomerId:link.globalCustomerId,salespersonId:"",requiresAssignment:false}, "Creditors supply goods to the company and do not need a salesperson");
+  }
   const pincode = cleanText(
     req.body.pincode ||
       link.addresses?.find?.((x) => upper(x?.type) === "BILLING")?.pincode ||
@@ -2683,6 +2746,11 @@ router.post(
           link.globalCustomerId,
           changes.identity,
         );
+      if (changes.identity?.gstin) {
+        link.gstin = upper(changes.identity.gstin);
+        link.displayIdentifier = link.gstin;
+      }
+      if (changes.identity?.legalName) link.localName = cleanText(changes.identity.legalName);
       const localChanges = { ...changes };
       delete localChanges.identity;
       Object.assign(link, localChanges);
@@ -2770,35 +2838,10 @@ router.post("/:globalId/verify-gst", async (req, res) => {
   );
   const g = pair.global;
   if (!g) return fail(res, "Customer not found", 404);
-  const gstin = req.body.gstin || g.gstins[0]?.value;
+  const gstin = req.body.gstin || customerGstin(pair.link || {},g);
   if (!gstin) return fail(res, "GSTIN not available");
-  const [profile, filing] = await Promise.all([
-    searchTaxpayer(gstin),
-    getReturnFilingStatus(gstin),
-  ]);
-  g.gstProfile = {
-    taxpayerType: profile.taxpayerType || profile.dty || "",
-    constitution: profile.constitution || profile.ctb || "",
-    registrationDate: profile.registrationDate || profile.rgdt || undefined,
-    lastVerifiedAt: new Date(),
-    filingStatus: filing.filingStatus || "UNKNOWN",
-  };
-  g.tradeName = profile.tradeName || profile.tradeNam || g.tradeName;
-  g.registeredAddress =
-    profile.principalAddress || profile.address || g.registeredAddress;
-  const verifiedGstin = upper(gstin);
-  const gstEntry = (g.gstins || []).find(
-    (x) => upper(x.value) === verifiedGstin,
-  );
-  if (gstEntry) {
-    gstEntry.status = "VERIFIED";
-    gstEntry.verifiedAt = new Date();
-  } else
-    g.gstins.push({
-      value: verifiedGstin,
-      status: "VERIFIED",
-      verifiedAt: new Date(),
-    });
+  const profile = await lookupCustomerGst(gstin,{tenantKey:req.auth.tenantKey,refresh:true});
+  const filing = {source:profile.source,gstin:profile.gstin,filingStatus:profile.filingFrequency || "UNKNOWN",filingFrequency:profile.filingFrequency,data:profile.filing || []};
   const health = customerHealth({
     gstScore: (filing.filingStatus || "").toUpperCase().includes("REGULAR")
       ? 100
@@ -2813,6 +2856,8 @@ router.post("/:globalId/verify-gst", async (req, res) => {
   await g.save();
   const link = pair.link;
   if (link) {
+    link.gstin = upper(gstin);
+    link.displayIdentifier = link.gstin;
     link.verification.identity = true;
     link.approvalHistory.push({
       action: "GST_VERIFIED",

@@ -1,6 +1,7 @@
 import { buildBookMonthSummary } from "../services/bookMonthSummary.js";
 import {applyBankCorrections} from "../services/superadminBookCorrectionRules.js";
-import { bankStatementOpening, bankStatementNext, bankTransferMovement } from "../services/bankStatementBalanceRules.js";
+import { bankAccountOpening, bankStatementNext, bankTransferMovement } from "../services/bankStatementBalanceRules.js";
+import { isBankStatementCashDeposit } from "../services/bankStatementCashRules.js";
 import {loadBankJournalRows} from '../services/bankJournalProjection.js';
 import express from "express";
 import multer from "multer";
@@ -11,7 +12,7 @@ import { ok, fail } from "../utils/http.js";
 import { makeId } from "../utils/ids.js";
 import { syncBankAccountLedger } from "../services/companyAccountingService.js";
 import { isAdminAuth } from "../utils/adminAccess.js";
-import { bankStatementIdentity, inspectBankLedgerRows } from "../services/bankLedgerIntegrityService.js";
+import { inspectBankLedgerRows } from "../services/bankLedgerIntegrityService.js";
 import { resolveBankDetails } from "../services/ifscMasterService.js";
 import { financialModels, postBalancedEntries } from "../services/accountingService.js";
 import { readRows, resolveColumns, valueFor } from "../utils/bulkSpreadsheet.js";
@@ -178,7 +179,7 @@ function normalizeStatementMode(rawMode, remarks) {
   // Every entry imported FROM a BANK STATEMENT is a bank-side movement.
   // "CASH DEPOSIT" in narration describes the other side; it does NOT turn
   // the bank entry into a cash payment/receipt. Explicitly map such deposits
-  // to Company Cash-in-Hand (Contra) during review when appropriate.
+  // to Company Cash-in-Hand (Contra); keep the statement movement in BANK mode.
   return "BANK";
 }
 
@@ -247,7 +248,7 @@ function normalizeStatementRows(rawRows, cols) {
     if(debit===0 && credit===0 && clean(rawAmount)) {
       const amount=Math.abs(Number(parseStatementAmount(rawAmount)??0));
       const direction=upper(rawDirection).replace(/[^A-Z]/g,"");
-      if(["CR","CREDIT","RECEIPT","DEPOSIT","IN","C"].includes(direction)) credit=amount;
+      if(["CR","CREDIT","RECEIPT","DEPOSIT","CASHDEPOSIT","CASHDEPOSITE","CASHDEP","IN","C"].includes(direction)) credit=amount;
       else if(["DR","DEBIT","PAYMENT","WITHDRAWAL","OUT","D"].includes(direction)) debit=amount;
       else {errors.push({row:rowNo,error:"Amount row requires a Receipt/Payment (Cr/Dr) direction; no transaction was silently skipped"});continue;}
     }
@@ -257,6 +258,7 @@ function normalizeStatementRows(rawRows, cols) {
 
     out.push({
       rowNo,date,sourcePartyName,partyName:partyHint,partyHint,remarks,mode,
+      sourceMode:clean(valueFor(row, cols.mode)),sourceType:clean(rawDirection),
       debit:round2(debit),credit:round2(credit),runningBalance:null,
     });
   }
@@ -315,7 +317,7 @@ async function buildSmartPartyMatcher(tenantKey,{excludeBankAccountId=""}={}) {
   for(const link of links){
     // The system-managed CASH party is not a payer/payee. Showing it in
     // narration matching allows accidental cash-account counterpostings.
-    // Cash deposits/withdrawals are selected explicitly as CASH:COMPANY.
+    // Explicit cash deposits use the internal CASH:COMPANY counterparty below.
     if(upper(link.systemKey)==="CASH"||upper(link.accountingProfile?.systemAccountCode)==="SYS_CASH")continue;
     const global=gm.get(String(link.globalCustomerId));
     const preferred=clean(link.localName||global?.tradeName||global?.legalName||link.displayIdentifier||link.globalCustomerId);
@@ -396,9 +398,8 @@ async function buildSmartPartyMatcher(tenantKey,{excludeBankAccountId=""}={}) {
     });
   }
 
-  // Explicitly selectable internal transfer counterparty. Do NOT give it
-  // generic aliases such as "CASH"; narration AI must never guess that a
-  // bank deposit is a contra without an accountant selecting this ledger.
+  // Match explicit cash deposits deterministically. Keep generic cash aliases
+  // out of party/AI matching so ordinary customer receipts retain their party.
   registerEntry({
     ref:"CASH:COMPANY",ownerType:"INTERNAL_CASH",ownerId:tenantKey,
     preferred:"Company Cash-in-Hand (Contra)",aliases:[],accountNumbers:[],
@@ -439,6 +440,9 @@ async function buildSmartPartyMatcher(tenantKey,{excludeBankAccountId=""}={}) {
   };
 
   const rank=(row={})=>{
+    if(isBankStatementCashDeposit(row))return [{
+      entry:byId.get("CASH:COMPANY"),score:100,source:"CASH_DEPOSIT",alias:"CASH DEPOSIT",
+    }];
     const remarks=clean(row.remarks);
     const remarkKey=normalizeName(remarks);
     const remarkTokens=new Set(tokenise(remarkKey));
@@ -487,7 +491,7 @@ async function buildSmartPartyMatcher(tenantKey,{excludeBankAccountId=""}={}) {
     const sameTop=ranked.filter(x=>x.score===top.score);
     if(top.score===100){
       const exact=uniqueEntry(sameTop.map(x=>x.entry));
-      if(exact.length===1)return {entry:exact[0],confidence:100,source:"ACCOUNT_NO_IN_REMARKS",candidateCount:1,candidates:ranked.slice(0,6)};
+      if(exact.length===1)return {entry:exact[0],confidence:100,source:top.source,candidateCount:1,candidates:ranked.slice(0,6)};
       return {entry:null,confidence:0,source:"AMBIGUOUS_ACCOUNT_NO",candidateCount:exact.length,candidates:ranked.slice(0,6)};
     }
     const gap=top.score-Number(second?.score||0);
@@ -548,39 +552,6 @@ async function resolveNarrationsWithAi(rows=[],matcher){
   return selected;
 }
 
-function statementFingerprint(financialYear,bankAccountId,row){
-  return crypto.createHash("sha256").update([
-    financialYear,bankAccountId,row.date.toISOString().slice(0,10),normalizeName(row.sourcePartyName ?? row.partyName),normalizeName(row.remarks),row.mode,
-    Number(row.debit||0).toFixed(2),Number(row.credit||0).toFixed(2),Number(row.rowNo||0)
-  ].join("|")).digest("hex");
-}
-
-function postedBankFingerprint(financialYear, bankAccountId, row) {
-  return crypto.createHash("sha256").update(
-    JSON.stringify([financialYear, bankStatementIdentity(bankAccountId, row)]),
-  ).digest("hex");
-}
-
-async function existingPostedBankRow({ BankStatementRow, tenantKey, financialYear, bankAccountId, row, excludeId }) {
-  const identity = postedBankFingerprint(financialYear, bankAccountId, row);
-  const filter = {
-    tenantKey, financialYear, bankAccountId,
-    transactionId: { $nin: [null, ""] },
-    ...(excludeId ? { _id: { $ne: excludeId } } : {}),
-  };
-  const direct = await BankStatementRow.findOne({ ...filter, postingFingerprint: identity }).select("_id").lean();
-  if (direct) return direct;
-  // Legacy imports predate postingFingerprint; compare the actual bank line
-  // without importId or the matched party name, neither identifies a bank line.
-  const candidates = await BankStatementRow.find({
-    ...filter, date: row.date,
-    debit: Number(row.debit || 0), credit: Number(row.credit || 0),
-  }).select("_id rowNo date remarks debit credit runningBalance").lean();
-  const same = bankStatementIdentity(bankAccountId, row);
-  return candidates.find((old) => bankStatementIdentity(bankAccountId, old) === same) || null;
-}
-
-
 const statementDateKey = (value) => {
   const d=value instanceof Date?value:new Date(value);
   return Number.isNaN(d.getTime())?0:d.getTime();
@@ -594,7 +565,7 @@ function sortStatementRows(rows=[]) {
 }
 
 function signedOpeningValue(opening={}) {
-  return bankStatementOpening(opening);
+  return bankAccountOpening(opening);
 }
 
 function manualTransactionFilter(tenantKey,financialYear,bankAccountId){
@@ -923,6 +894,7 @@ router.get("/", async (req, res) => {
     const signed=closingById.get(String(row._id));
     return fy?{
       ...row,fyOpeningBalance:fy.amount,fyOpeningBalanceType:fy.type,fyOpeningConfigured:fy.exists,
+      fyOpeningSignedBalance:fy.exists?signedOpeningValue(fy):0,
       fyClosingBalance:Math.abs(signed??0),fyClosingBalanceType:(signed??0)<0?'DR':'CR',
     }:row;
   });
@@ -1083,11 +1055,13 @@ router.get("/transactions", async (req,res)=>{
     ...journalRows,
   ];
   const reportBank=bankAccountId?await BankAccount.findOne({tenantKey:req.auth.tenantKey,bankAccountId}).lean():null;
+  const movementOrder=new Map();
   if(reportBank){
     const opening=openingForYear(reportBank,financialYear);let running=opening.exists?signedOpeningValue(opening):0;
     const balances=new Map();
     for(const movement of await loadPostedBankMovements({tenantKey:req.auth.tenantKey,financialYear,bankAccountId,journalRows})){
       running=bankStatementNext(running,movement.debit,movement.credit);balances.set(movement._listId,running);
+      movementOrder.set(movement._listId,movementOrder.size);
     }
     for(const row of merged)if(balances.has(row._listId))row.runningBalance=balances.get(row._listId);
   }
@@ -1102,7 +1076,14 @@ router.get("/transactions", async (req,res)=>{
       if(type==='PAYMENT'&&Number(row.debit||0)<=0)return false;
       return true;
     })
-    .sort((a,b)=>new Date(b.date||0)-new Date(a.date||0));
+    // Read the book in the same order used to calculate its running balances.
+    // Reversing dates (or same-day upload rows) makes debits look like inflows
+    // and credits look like outflows when reading down the expanded month.
+    // Sort before pagination so the first page starts with the first entry.
+    .sort((a,b)=>statementDateKey(a.date)-statementDateKey(b.date)
+      || (movementOrder.get(a._listId)??Number.MAX_SAFE_INTEGER)-(movementOrder.get(b._listId)??Number.MAX_SAFE_INTEGER)
+      || movementSort(a,b)
+      || String(a._listId||"").localeCompare(String(b._listId||"")));
   // These totals include both posted statement rows and direct vouchers, never
   // merely the currently paginated rows. The UI labels the active filters.
   // Summary is computed from the complete FY source set, not the visible page.
@@ -1147,7 +1128,7 @@ async function bankLedgerAudit({tenantKey,financialYear}){
   ]);
   const seen=new Map(),duplicateStatements=[];
   for(const row of postedStatements){
-    const id=postedBankFingerprint(financialYear,row.bankAccountId,row);
+    const id=`${row.bankAccountId}:${row.transactionId}`;
     if(seen.has(id))duplicateStatements.push({rowId:String(row._id),transactionId:row.transactionId,originalTransactionId:seen.get(id)});
     else seen.set(id,row.transactionId);
   }
@@ -1296,35 +1277,13 @@ router.post("/:id/statement-preview", upload.single("file"), async (req,res,next
       });
     }
 
-    // Detect duplicates BEFORE calculating balances. Running Balance is no
-    // longer part of a bank-line identity, so changing/recalculating it can
-    // never create false duplicate/mismatch errors.
-    const uniqueRows=[];
-    let duplicateRows=0;
-    const seenInFile=new Set();
-    for(const r of rows){
-      const identity=postedBankFingerprint(financialYear,bank.bankAccountId,r);
-      const duplicate=seenInFile.has(identity)||await existingPostedBankRow({
-        BankStatementRow,
-        tenantKey:req.auth.tenantKey,
-        financialYear,
-        bankAccountId:bank.bankAccountId,
-        row:r,
-      });
-      seenInFile.add(identity);
-      if(duplicate){duplicateRows++;continue;}
-      uniqueRows.push(r);
-    }
-    if(!uniqueRows.length){
-      return fail(res,"All rows in this file are already imported",409,{duplicateRows});
-    }
-
+    // Every uploaded row is retained, including repeated files and bank lines.
     const calculated=await calculateDraftRunningBalances({
       tenantKey:req.auth.tenantKey,
       financialYear,
       bankAccountId:bank.bankAccountId,
       openingSigned:fyOpeningSigned,
-      draftRows:uniqueRows,
+      draftRows:rows,
     });
     rows=calculated.rows;
 
@@ -1339,7 +1298,6 @@ router.post("/:id/statement-preview", upload.single("file"), async (req,res,next
     const preview=[];
     let unmatchedRows=0,autoMatchedRows=0;
     for(const r of rows){
-      const sourceFingerprint=statementFingerprint(financialYear,bank.bankAccountId,r);
       const found=aiMatchByRow.get(Number(r.rowNo))||localMatchByRow.get(Number(r.rowNo))||matcher.detect(r);
       const entry=found.entry;
       const partyId=entry?.ref||"";
@@ -1347,19 +1305,19 @@ router.post("/:id/statement-preview", upload.single("file"), async (req,res,next
       const partyCode=entry?.partyAccountCode||"SYS_SUSPENSE";
       const classification=entry?"AUTO_MATCHED":"SUSPENSE";
       if(entry)autoMatchedRows++;else unmatchedRows++;
-      const fingerprint=crypto.createHash("sha256").update(`${importId}|${sourceFingerprint}`).digest("hex");
+      const fingerprint=crypto.createHash("sha256").update(`${importId}|${r.rowNo}`).digest("hex");
       const doc=await BankStatementRow.create({
         tenantKey:req.auth.tenantKey,financialYear,importId,
         bankAccountId:bank.bankAccountId,rowNo:r.rowNo,date:r.date,
         partyName,remarks:r.remarks,mode:r.mode,debit:r.debit,credit:r.credit,
-        runningBalance:r.runningBalance,fingerprint,sourceFingerprint,
+        runningBalance:r.runningBalance,fingerprint,
         matchedPartyGlobalId:partyId,matchedPartyName:partyName,partyAccountCode:partyCode,
         transactionType:r.credit>0?"RECEIPT":"PAYMENT",transactionId:"",
         classification,detectionSource:found.source,matchConfidence:found.confidence,
         candidateCount:found.candidateCount,createdBy:req.auth.sub,
         createdByNameSnapshot:req.auth.name||"",
       });
-      preview.push({...doc.toObject(),date:r.date.toISOString(),duplicate:false});
+      preview.push({...doc.toObject(),date:r.date.toISOString()});
     }
 
     const totalDebit=round2(rows.reduce((s,x)=>s+x.debit,0));
@@ -1372,7 +1330,7 @@ router.post("/:id/statement-preview", upload.single("file"), async (req,res,next
       accountNumberSnapshot:bank.accountNumber,fileName:req.file.originalname,
       openingBalance:calculated.balanceBeforeFirstDraft,closingBalance,
       totalDebit,totalCredit,totalRows:rows.length,postedRows:0,unmatchedRows,
-      duplicateRows,errorRows:0,status:"DRAFT_REVIEW",importedBy:req.auth.sub,
+      duplicateRows:0,errorRows:0,status:"DRAFT_REVIEW",importedBy:req.auth.sub,
       importedByNameSnapshot:req.auth.name||"",
     });
 
@@ -1383,7 +1341,6 @@ router.post("/:id/statement-preview", upload.single("file"), async (req,res,next
       financialYear,
       totalRows:rows.length,
       reviewRows:preview,
-      duplicateRows,
       autoMatchedRows,
       unmatchedRows,
       fyOpeningBalance:fyOpeningSigned,
@@ -1392,7 +1349,7 @@ router.post("/:id/statement-preview", upload.single("file"), async (req,res,next
       ignoredTemplateRows:normalized.ignoredTemplateRows,
       closingBalance,totalDebit,totalCredit,
       runningBalanceCalculated:true,
-    },`Statement ready for review: ${autoMatchedRows} auto-matched, ${unmatchedRows} suspense, ${duplicateRows} duplicates skipped. Running Balance calculated automatically.`);
+    },`Statement ready for review: ${autoMatchedRows} auto-matched, ${unmatchedRows} suspense. All uploaded rows included. Running Balance calculated automatically.`);
   }catch(error){return next(error);}
 });
 
@@ -1468,34 +1425,10 @@ router.put("/:id/statement-review/:importId", async (req,res,next)=>{
 
     if(validation.length)return fail(res,"Some edited bank statement rows are invalid",400,{errors:validation.slice(0,50)});
 
-    // Duplicate checking uses transaction identity only. Running Balance is
-    // intentionally excluded because it is derived, not uploaded data.
-    const seen=new Set();
-    for(const item of prepared){
-      const sourceRow={
-        rowNo:item.doc.rowNo,date:item.date,sourcePartyName:"",partyName:"",
-        remarks:item.remarks,mode:item.mode,debit:item.debit,credit:item.credit,
-      };
-      const identity=postedBankFingerprint(financialYear,bank.bankAccountId,sourceRow);
-      if(seen.has(identity)){
-        validation.push({row:item.doc.rowNo,error:"Duplicate transaction inside the uploaded statement"});
-        continue;
-      }
-      seen.add(identity);
-      const duplicate=await existingPostedBankRow({
-        BankStatementRow,tenantKey:req.auth.tenantKey,financialYear,
-        bankAccountId:bank.bankAccountId,row:sourceRow,excludeId:item.doc._id,
-      });
-      if(duplicate)validation.push({row:item.doc.rowNo,error:"This bank transaction is already posted"});
-    }
-    if(validation.length)return fail(res,"Some edited bank statement rows are invalid",400,{errors:validation.slice(0,50)});
-
     for(const item of prepared){
       const {doc,date,remarks,mode,debit,credit}=item;
       const selected=item.selected||null;
       const requested=clean(item.requested);
-      const sourceRow={rowNo:doc.rowNo,date,sourcePartyName:"",partyName:"",remarks,mode,debit,credit};
-      const editedFingerprint=statementFingerprint(financialYear,bank.bankAccountId,sourceRow);
 
       doc.date=date;
       doc.remarks=remarks;
@@ -1503,8 +1436,6 @@ router.put("/:id/statement-review/:importId", async (req,res,next)=>{
       doc.debit=debit;
       doc.credit=credit;
       doc.transactionType=credit>0?"RECEIPT":"PAYMENT";
-      doc.fingerprint=crypto.createHash("sha256").update(`${batch.importId}|${editedFingerprint}`).digest("hex");
-      doc.sourceFingerprint=editedFingerprint;
       doc.matchedPartyGlobalId=selected?.ref||"";
       doc.matchedPartyName=selected?.preferred||"Suspense Account";
       doc.partyName=selected?.preferred||"Suspense Account";
@@ -1612,49 +1543,16 @@ router.post("/:id/statement-submit/:importId", async (req,res,next)=>{
         const partyId=selected?.ref||"";const partyName=selected?.preferred||"Suspense Account";const partyCode=selected?.partyAccountCode||"SYS_SUSPENSE";const partyLedgerId=selected?.ledgerId||"";
         if(selected?.ownerType==="USER"&&partyCode==="SYS_SUSPENSE")throw new Error(`Set Accounting Account Type for ${partyName} in User Master before posting this bank row`);
         if(partyCode==="SYS_CASH"&&selected?.ownerType!=="INTERNAL_CASH")throw new Error("Use Company Cash-in-Hand (Contra) for an internal Cash/Bank transfer. Do not select CASH as a normal receipt/payment party.");
-        // Potential duplication MUST be checked irrespective of the selected
-        // party. A previously posted DMS contra is still a bank movement even
-        // when the imported narration is incorrectly mapped to Suspense.
-        const utcDay=new Date(r.date.toISOString().slice(0,10)+"T00:00:00.000Z");
-        const utcNext=new Date(utcDay.getTime()+86400000);
-        const sameAmount=Number(r.credit>0?r.credit:r.debit);
-        const {ContraVoucher,BankTransfer,LedgerEntry:CompanyJournal}=financialModels(req.auth.tenantKey,financialYear);
-        // A manually posted bank-to-bank transfer has ALREADY moved both bank
-        // balances. Reject an equal statement row instead of posting it again
-        // as a customer receipt/payment. Reconcile it to that transfer.
-        const manualTransfer=await BankTransfer.exists({
-          tenantKey:req.auth.tenantKey,financialYear,status:"POSTED",
-          ...(r.credit>0?{toBankAccountId:bank.bankAccountId}:{fromBankAccountId:bank.bankAccountId}),
-          date:{$gte:utcDay,$lt:utcNext},amount:sameAmount,
-        });
-        if(manualTransfer)throw new Error("This bank statement row may duplicate an internal bank-to-bank transfer of the same date and amount. Reconcile it with the transfer instead of posting another customer voucher.");
-        const manualContra=await ContraVoucher.exists({
-          tenantKey:req.auth.tenantKey,financialYear,bankAccountId:bank.bankAccountId,status:"POSTED",
-          direction:r.credit>0?"DEPOSIT":"WITHDRAWAL",
-          date:{$gte:utcDay,$lt:utcNext},amount:sameAmount,
-        });
-        if(manualContra)throw new Error("Possible duplicate bank transaction: a Cash/Bank contra of the same amount and date already exists for this bank account. Reconcile the statement instead of posting twice.");
-        const appCashDeposit=r.credit>0?await CompanyJournal.exists({
-          tenantKey:req.auth.tenantKey,financialYear,status:"POSTED",
-          transactionType:"SALESPERSON_BANK_DEPOSIT",accountCode:bankSystemCode,
-          bankAccountId:bank.bankAccountId,date:{$gte:utcDay,$lt:utcNext},debit:sameAmount,
-        }):null;
-        if(appCashDeposit)throw new Error("Possible duplicate: Sales Person App already recorded a cash-to-bank deposit with this date and amount. Reconcile before posting bank statement row.");
-
-        const duplicate=await existingPostedBankRow({
-          BankStatementRow,tenantKey:req.auth.tenantKey,financialYear,bankAccountId:bank.bankAccountId,row:r,excludeId:r._id,
-        });
-        if(duplicate)throw new Error(`Bank transaction already posted (row ${r.rowNo}); re-import rejected`);
-        // Unique partial DB index claims the statement line before creating
-        // the receipt/payment; concurrent submissions cannot post it twice.
-        const uniqueIdentity=postedBankFingerprint(financialYear,bank.bankAccountId,r);
+        // Claim this saved row only. Separate uploads and identical bank lines
+        // have separate row IDs and are always allowed to post independently.
+        const rowClaim=`statement-row:${r._id}`;
         const claim=await BankStatementRow.findOneAndUpdate({
           _id:r._id,tenantKey:req.auth.tenantKey,financialYear,
           transactionId:{$in:[null,""]},postingFingerprint:{$exists:false},
-        },{$set:{postingFingerprint:uniqueIdentity}},{new:true});
+        },{$set:{postingFingerprint:rowClaim}},{new:true});
         if(!claim)throw new Error(`Row ${r.rowNo} was already claimed or posted by another submission`);
         claimed=true;
-        r.postingFingerprint=uniqueIdentity;
+        r.postingFingerprint=rowClaim;
         const isReceipt=r.credit>0,amount=isReceipt?Number(r.credit||0):Number(r.debit||0),transactionId=makeId(isReceipt?"RCT":"PAY");
         createdTransactionId=transactionId;
         createdType=isReceipt?"RECEIPT":"PAYMENT";
@@ -1683,7 +1581,7 @@ router.post("/:id/statement-submit/:importId", async (req,res,next)=>{
         if(!selected)unmatchedRows++;
       }catch(error){
         // If any step failed, remove this attempt's incomplete voucher + journal
-        // before clearing its uniqueness claim, so retry never multiplies entries.
+        // before releasing this saved row, so retry never multiplies entries.
         if(createdTransactionId){
           const {LedgerEntry}=financialModels(req.auth.tenantKey,financialYear);
           await LedgerEntry.deleteMany({tenantKey:req.auth.tenantKey,financialYear,transactionId:createdTransactionId});
@@ -1725,7 +1623,7 @@ router.post("/:id/statement-submit/:importId", async (req,res,next)=>{
 
     return ok(res,{
       importId:batch.importId,postedRows,postedReceipts,postedPayments,unmatchedRows,errorRows,
-      totalRows:batch.totalRows,duplicateRows:batch.duplicateRows,
+      totalRows:batch.totalRows,
       closingBalance:batch.closingBalance,
       bankClosingBalance:rebuilt.closingBalance,
       runningBalanceRebuilt:rebuilt.updated,

@@ -1,4 +1,8 @@
+import {PriceDiscountRule} from "../models/index.js";
+import {mobileCompanyTargets} from '../services/companyTargetService.js';
+import {applyVariableDiscountsToOrder} from "../services/variableDiscountService.js";
 import express from "express";
+import {debtorPartyFilter} from '../utils/salesCustomer.js';
 import mongoose from "mongoose";
 import multer from "multer";
 import { BankAccount, CustomerSupportTicket, CustomerDamageClaim, CustomerGrade, CustomerLink, CustomerVisit, FileMeta, GenericRecord, GlobalCustomer, Lead, Product, SalesCompetitorIntel, SalesCrmActivity, SalespersonTrip, SalesRoutePlan, Target, User, Pincode, OtpChallenge,CollectionClaim } from "../models/index.js";
@@ -109,7 +113,7 @@ async function collectorCustomerFilter(req, extra = {}) {
 
 async function visibleCustomerFilter(req, extra = {}) {
   if (isCollectionExecutiveRole(req.auth?.role)) return collectorCustomerFilter(req, extra);
-  const filter = { tenantKey: req.auth.tenantKey, status: { $nin: ["INACTIVE", "DEACTIVATED"] }, ...extra };
+  const filter = { tenantKey: req.auth.tenantKey, status: { $nin: ["INACTIVE", "DEACTIVATED"] }, ...extra, ...debtorPartyFilter };
   const scope = await visibility(req);
   if (!scope.unrestricted) filter.salespersonId = { $in: scope.userIds };
   return { filter, scope };
@@ -582,7 +586,7 @@ async function receiptViewerScope(req, requested = "ME") {
 const effectiveCashStatus = { $in: ["POSTED", "APPROVED"] };
 
 async function collectionTargetForUser({ tenantKey, financialYear, userId, at = new Date() }) {
-  const target = await Target.findOne({ tenantKey, financialYear, level: "USER", entityId: clean(userId), status: { $ne: "CANCELLED" } }).lean();
+  const target = await Target.findOne({ source:{$ne:"COMPANY_HIERARCHY_V2"}, tenantKey, financialYear, level: "USER", entityId: clean(userId), status: { $ne: "CANCELLED" } }).lean();
   const mk = monthKey(at);
   const monthNo = String(new Date(at).getMonth() + 1).padStart(2, "0");
   const fullMonth = new Date(at).toLocaleString("en-US", { month: "long" });
@@ -1477,6 +1481,8 @@ router.post("/orders", async (req, res) => {
         ...(isDmsOrder ? { gradeDiscountPct: gradePct } : {}),
         discountPct, taxable, gstRateSnapshot:gstRate, tax, lineTotal });
     }
+    const slabRules=await PriceDiscountRule.find({tenantKey:req.auth.tenantKey,status:"ACTIVE",mode:"VARIABLE",basis:"QUANTITY"}).sort({code:1}).lean();
+    const slabPricing=applyVariableDiscountsToOrder(items,slabRules,{gradeCode:customer.gradeCode||"",date:String(req.body.date||new Date().toISOString()).slice(0,10)});items.splice(0,items.length,...slabPricing.items);discountTotal+=slabPricing.variableDiscountTotal;taxTotal=slabPricing.taxTotal;grandTotal=slabPricing.grandTotal;
     subtotal=money(subtotal); discountTotal=money(discountTotal); taxTotal=money(taxTotal); grandTotal=money(grandTotal);
     if (!items.length) return fail(res, "Enter quantity for at least one product", 400);
     const { SalesOrder, OrderEvent, OrderNotification } = financialModels(req.auth.tenantKey, financialYear);
@@ -1539,7 +1545,7 @@ router.post("/orders", async (req, res) => {
       repeatFromOrderNo: clean(req.body.repeatFromOrderNo),
       repeatFromInvoiceNo: clean(req.body.repeatFromInvoiceNo),
       items,
-      subtotal: money(subtotal), discountTotal: money(discountTotal), taxTotal: money(taxTotal), grandTotal: money(grandTotal),
+      subtotal: money(subtotal), discountTotal: money(discountTotal), variableDiscountTotal:slabPricing.variableDiscountTotal,appliedVariableDiscounts:slabPricing.appliedVariableDiscounts,taxTotal: money(taxTotal), grandTotal: money(grandTotal),
       remarks: clean(req.body.remarks),
       status: creditHold ? "CREDIT_HOLD" : "SUBMITTED",
       creditControl: {
@@ -3446,6 +3452,13 @@ router.get("/voice/customer/:globalId", async(req,res)=>{
   try{await requireVisibleCustomer(req,req.params.globalId);const items=await SalesCrmActivity.find({tenantKey:req.auth.tenantKey,customerGlobalId:clean(req.params.globalId),status:"SAVED"}).sort({createdAt:-1}).limit(50).lean();return ok(res,{items});}catch(error){return fail(res,error.message,error.statusCode||500);}
 });
 
+router.get('/targets',async(req,res)=>{
+  try{
+    const {filter}=await visibleCustomerFilter(req,{status:'ACTIVE'});
+    const customers=await CustomerLink.find(filter).select('globalCustomerId').lean();
+    return ok(res,await mobileCompanyTargets({tenantKey:req.auth.tenantKey,userId:req.auth.sub,visibleCustomerIds:customers.map(row=>row.globalCustomerId),financialYear:fyOf(req),period:String(req.query.period||'SCHEME'),periodKey:String(req.query.periodKey||'')}));
+  }catch(error){return fail(res,error.message,error.statusCode||400);}
+});
 router.get("/collection-target", async (req, res) => {
   try {
     const financialYear = fyOf(req), at = req.query.date ? new Date(req.query.date) : new Date();
@@ -3903,7 +3916,7 @@ router.get("/home", async (req, res) => {
       SalesOrder.aggregate([{ $match: { tenantKey: req.auth.tenantKey, financialYear, salespersonId: req.auth.sub, date: { $gte: todayStart, $lt: todayEnd }, status: { $nin: ["CANCELLED", "REJECTED"] } } }, { $group: { _id: null, sales: { $sum: "$grandTotal" }, orders: { $sum: 1 } } }]),
       ids.length ? SalesInvoice.aggregate([{ $match: { tenantKey:req.auth.tenantKey,financialYear,customerGlobalId:{$in:ids},status:"POSTED",invoiceType:{$ne:"PERFORMA"},date:{$gte:todayStart,$lt:todayEnd} } },{ $group: {_id:null,amount:{$sum:"$grandTotal"},count:{$sum:1}} }]) : [],
       Receipt.aggregate([{ $match: { tenantKey: req.auth.tenantKey, financialYear, status: "POSTED", date: { $gte: todayStart, $lt: todayEnd }, ...collectionOwnerFilter(req.auth.sub) } }, { $group: { _id: null, amount: { $sum: "$amount" }, count: { $sum: 1 } } }]),
-      Target.findOne({ tenantKey: req.auth.tenantKey, financialYear, level: "USER", entityId: req.auth.sub, status: { $ne: "CANCELLED" } }).lean(),
+      Target.findOne({ source:{$ne:"COMPANY_HIERARCHY_V2"}, tenantKey: req.auth.tenantKey, financialYear, level: "USER", entityId: req.auth.sub, status: { $ne: "CANCELLED" } }).lean(),
       ids.length ? SalesInvoice.aggregate([{ $match: { tenantKey: req.auth.tenantKey, financialYear, customerGlobalId: { $in: ids }, status: "POSTED", date: { $gte: fyStart, $lt: fyEnd } } }, { $group: { _id: { year: { $year: "$date" }, month: { $month: "$date" } }, amount: { $sum: "$grandTotal" }, count: { $sum: 1 } } }]) : [],
       ids.length ? Receipt.aggregate([{ $match: { tenantKey: req.auth.tenantKey, financialYear, customerGlobalId: { $in: ids }, status: "POSTED", date: { $gte: fyStart, $lt: fyEnd } } }, { $group: { _id: { year: { $year: "$date" }, month: { $month: "$date" } }, amount: { $sum: "$amount" }, count: { $sum: 1 } } }]) : [],
       SalesRoutePlan.findOne({ tenantKey: req.auth.tenantKey, salespersonId: String(req.auth.sub), dateKey: localDateKey() }).sort({ updatedAt: -1 }).lean(),

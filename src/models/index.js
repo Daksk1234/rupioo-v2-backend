@@ -119,6 +119,7 @@ const userSchema = new Schema({
   // Existing login users remain enabled. New person/account records can be
   // created without exposing email/password fields by setting this false.
   loginEnabled: { type: Boolean, default: true, index: true },
+  formLayouts: { type: Schema.Types.Mixed, default: {} },
   lastLoginAt: Date,
   lastLoginIp: String,
   lastLoginUserAgent: String,
@@ -252,12 +253,15 @@ const genericRecordSchema = new Schema({
   createdBy: String, updatedBy: String
 }, { timestamps: true });
 genericRecordSchema.index({ tenantKey: 1, app: 1, resource: 1, createdAt: -1 });
+genericRecordSchema.index({tenantKey:1,app:1,resource:1,reference:1},{unique:true,name:"unique_invoice_promotion_balance",partialFilterExpression:{resource:"invoice-promotion-rewards"}});
+// A bank reference / cheque cannot fund two cash-discount invoice requests.
+genericRecordSchema.index({tenantKey:1,app:1,resource:1,"data.paymentKey":1},{unique:true,name:"unique_invoice_discount_payment",partialFilterExpression:{resource:"invoice-discount-payments","data.paymentKey":{$type:"string"}}});
 
 const globalCustomerSchema = new Schema({
   hiddenId: { type: String, required: true, unique: true, index: true },
   legalName: { type: String, required: true, index: true },
   customerType: { type: String, enum: ["BUSINESS", "INDIVIDUAL"], default: "BUSINESS" },
-  gstins: [{ value: { type: String, uppercase: true }, state: String, status: String, verifiedAt: Date }],
+  gstins: [{ value: { type: String, uppercase: true }, state: String, status: String, verifiedAt: Date, profile: Schema.Types.Mixed }],
   pan: { type: String, uppercase: true, index: true, sparse: true },
   aadhaarHash: { type: String, select: false, index: true, sparse: true },
   aadhaarMasked: String,
@@ -265,6 +269,7 @@ const globalCustomerSchema = new Schema({
   emails: [{ value: String, verified: Boolean, primary: Boolean, active: { type: Boolean, default: true } }],
   tradeName: String,
   registeredAddress: String,
+  registryDetails: { type: Schema.Types.Mixed, default: {} },
   gstProfile: { taxpayerType: String, constitution: String, registrationDate: Date, lastVerifiedAt: Date, filingStatus: String },
   globalHealth: { score: { type: Number, default: 0 }, grade: String, color: String, confidence: String, updatedAt: Date },
   linkedTenants: [{ tenantKey: String, linkedAt: Date }]
@@ -277,6 +282,8 @@ const customerLinkSchema = new Schema({
   tenantKey: { type: String, required: true, index: true },
   globalCustomerId: { type: String, required: true, index: true },
   displayIdentifier: { type: String, required: true, index: true },
+  // Selected registration for this party; a PAN can own multiple GSTINs.
+  gstin: { type:String, uppercase:true, trim:true },
   localName: String,
   customerType: { type: String, default: "BUSINESS" },
   paymentType: { type: String, enum: ["CASH", "CREDIT"], default: "CASH" },
@@ -434,6 +441,7 @@ const hsnSchema = new Schema({
   type: { type: String, default: "HSN" },
   description: { type: String, required: true, text: true },
   gstRate: Number, cgstRate: Number, sgstRate: Number, igstRate: Number, cessRate: Number,
+  rateHistory: [{ effectiveFrom: {type:String,required:true}, gstRate: {type:Number,min:0,max:100,required:true}, cessRate: Number, changedBy:String, changedAt:Date }],
   effectiveFrom: Date, effectiveTill: Date, status: { type: String, default: "ACTIVE" }
 }, { timestamps: true });
 
@@ -540,17 +548,31 @@ const customerGradeSchema = new Schema({
   tenantKey: { type: String, required: true, index: true },
   code: { type: String, required: true, uppercase: true, index: true },
   name: { type: String, required: true, index: true },
-  discountPct: { type: Number, default: 0, min: 0 },
+  discountPct: { type: Number, default: 0, min: 0, max: 99.999 },
   description: String,
   status: { type: String, default: "ACTIVE", index: true }
 }, { timestamps: true });
 customerGradeSchema.index({ tenantKey: 1, code: 1 }, { unique: true });
+
+const invoiceAdjustmentMasterSchema = new Schema({
+  tenantKey:{type:String,required:true,index:true},title:{type:String,required:true},
+  type:{type:String,enum:["Discount","Charges"],required:true},method:{type:String,enum:["Amount","Percentage"],required:true},
+  value:{type:Number,min:0,required:true},appliesTo:{type:String,enum:["BOTH","SALES","PURCHASE"],default:"BOTH"},status:{type:String,enum:["ACTIVE","INACTIVE"],default:"ACTIVE"}
+},{timestamps:true});
+export const InvoiceAdjustmentMaster = mongoose.model("InvoiceAdjustmentMaster",invoiceAdjustmentMasterSchema);
 
 const priceDiscountRuleSchema = new Schema({
   tenantKey: { type: String, required: true, index: true },
   code: { type: String, required: true, uppercase: true, trim: true },
   name: { type: String, required: true },
   mode: { type: String, enum: ["FIXED", "VARIABLE"], default: "VARIABLE" },
+  basis: { type: String, enum: ["CASH", "QUANTITY", "TARGET", "FESTIVAL", "YEARLY_TARGET", "SPECIAL"] },
+  slabMetric: { type: String, enum: ["AMOUNT", "QUANTITY", "ACHIEVEMENT_PERCENT"] },
+  startsOn: String, endsOn: String, gradeCodes: [String],
+  target: { source: String, metric: String, threshold: Number, productId: String, startDate: String, endDate: String, schemeName: String },
+  promotion: Schema.Types.Mixed,
+  activityId: { type: String, index: true },
+  slabs: [{ min: { type: Number, min: 0 }, max: { type: Number, min: 0 }, discountPct: { type: Number, min: 0, max: 99.999 } }],
   defaultPct: { type: Number, default: 0, min: 0, max: 99.999 },
   status: { type: String, enum: ["ACTIVE", "INACTIVE"], default: "ACTIVE" }
 }, { timestamps: true });
@@ -713,6 +735,8 @@ const companyProfileSchema = new Schema({
   firstCashFinancialYear:{type:String,default:""},
   firstCashOpeningBalance:{type:Number,default:0},
   chequeBounceCharge:{type:Number,default:0,min:0,max:100000},
+  // One pricing-discount policy per company; products keep their own base prices.
+  commonPricingDiscounts:{type:Schema.Types.Mixed,default:undefined},
   // Sales invoice number series configured by the company Superadmin.
   // Final format: PREFIX-NUMBER-SUFFIX. nextNumber is consumed atomically.
   salesInvoicePrefix:{type:String,default:""},
@@ -994,7 +1018,7 @@ const leadSchema = new Schema({
   assignmentHistory: [{ fromUserId: String, toUserId: String, at: Date, by: String, reason: String }],
 
   stage: { type: String, default: "NEW", index: true },
-  priority: { type: String, default: "NORMAL", index: true },
+  priority: { type: String, index: true },
   nextFollowUpAt: { type: Date, index: true },
   lastActivityAt: Date,
   lastVisitAt: Date,
@@ -1007,6 +1031,7 @@ const leadSchema = new Schema({
     submittedAt: Date,
     customerGlobalId: String,
     customerStatus: String,
+    draft: {type:Schema.Types.Mixed,default:{}},
     verifiedAt: Date,
     verifiedBy: String,
     rejectedAt: Date,
@@ -1040,7 +1065,7 @@ const leadCreationRequestSchema = new Schema({
   source: String,
   sourceReference: String,
   productInterest: [String],
-  priority: { type: String, default: "NORMAL" },
+  priority: { type: String },
   note: String,
   status: { type: String, enum: ["PENDING", "APPROVED", "REJECTED", "CANCELLED"], default: "PENDING", index: true },
   reviewedBy: String,
@@ -1262,13 +1287,19 @@ const targetSchema = new Schema({
   financialYear: { type: String, required: true, index: true },
   level: { type: String, enum: ["COMPANY", "REGION", "TERRITORY", "MANAGER", "USER", "CUSTOMER", "PRODUCT", "CATEGORY"] },
   entityId: { type: String, index: true },
+  targetName: String, entityName: String, source: String, allocationEdited: {type:Boolean,default:false},
+  schemeId:{type:String,index:true},allocationRevision:{type:String,index:true},nodeKey:String,parentKey:String,hierarchyRole:String,hierarchyLabel:String,depth:Number,capacityWeight:Number,historySales:Number,suggestedCapacity:Number,capacityReason:String,children:[String],
+  startsOn:String,endsOn:String,targetType:String,
+  productTargets: [Schema.Types.Mixed], customerIds: [String],
   annual: { sales: Number, grossProfit: Number, collection: Number, visits: Number, newCustomers: Number },
-  monthly: [{ month: String, sales: Number, grossProfit: Number, collection: Number, visits: Number, newCustomers: Number, status: String }],
+  monthly: [{ month: String, sales: Number, grossProfit: Number, collection: Number, visits: Number, newCustomers: Number, status: String, productTargets:[Schema.Types.Mixed], isEdited:Boolean }],
   weights: { sales: Number, grossProfit: Number, collection: Number, productMix: Number, marginQuality: Number, newCustomers: Number, leadsVisits: Number },
   achievement: { sales: Number, grossProfit: Number, collection: Number, visits: Number, newCustomers: Number, overallScore: Number },
   status: { type: String, default: "DRAFT" },
   version: { type: Number, default: 1 }
 }, { timestamps: true });
+
+targetSchema.index({tenantKey:1,schemeId:1,allocationRevision:1,nodeKey:1},{unique:true,partialFilterExpression:{source:"COMPANY_HIERARCHY_V2"},name:"unique_company_target_revision_node"});
 
 const barcodeSchema = new Schema({
   barcodeId: { type: String, required: true, unique: true, index: true },
@@ -1287,8 +1318,11 @@ const brandingSchema = new Schema({
 const fileMetaSchema = new Schema({
   fileId: { type: String, required: true, unique: true, index: true }, tenantKey: { type: String, index: true },
   module: String, entityType: String, entityId: String, originalName: String, mimeType: String, size: Number,
-  storageKey: String, access: { type: String, default: "PRIVATE" }, checksum: String, uploadedBy: String
+  storageKey: String, access: { type: String, default: "PRIVATE" }, checksum: String, uploadedBy: String,
+  // Small company print assets must survive a missing local storage folder.
+  backupData: { type: Buffer, select: false }
 }, { timestamps: true });
+fileMetaSchema.set("toJSON", { transform(_doc, value) { delete value.backupData; return value; } });
 
 const otpSchema = new Schema({
   otpId: { type: String, required: true, unique: true, index: true }, tenantKey: String, transactionId: String, actionType: String,

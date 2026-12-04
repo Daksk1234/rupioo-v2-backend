@@ -151,6 +151,9 @@ function normalizeTaxpayer(payload, requestedGstin) {
   const additionalPlaces = Array.isArray(data?.adadr) ? data.adadr : [];
   const additionalAddressRaw = additionalPlaces[0]?.addr || {};
   const gstin = normalizeGstin(data?.gstin || requestedGstin);
+  if (gstin !== requestedGstin) {
+    throw serviceError(`GST provider returned ${gstin} for requested GSTIN ${requestedGstin}. Details were not saved.`, 502, {code:"GSTIN_MISMATCH"});
+  }
   const natureOfBusiness = Array.isArray(data?.nba)
     ? data.nba.map(text).filter(Boolean)
     : data?.nba

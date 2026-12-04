@@ -20,7 +20,7 @@ const pct = (n, label) => {
 };
 export const orderedDiscounts = ({ gradePct = 0, rules = [], overrides = {}, pricingStyle = 'LEGACY' } = {}) => {
   const grade = { code: 'GRADE', name: 'Grade Discount', mode: 'FIXED', percent: pct(gradePct, 'Grade Discount') };
-  const extras = (rules || []).filter(r => r.status !== 'INACTIVE').map(rule => {
+  const extras = (rules || []).filter(r => r.status !== 'INACTIVE' && !r.basis).map(rule => {
     const override = overrides?.[rule.code] || {};
     const percent = pct(rule.mode === 'FIXED' ? (rule.defaultPct ?? 0) : (override.percent ?? rule.defaultPct ?? 0), `${rule.name || rule.code} discount`);
     return { code: String(rule.code), name: rule.name || rule.code, mode: rule.mode === 'VARIABLE' ? 'VARIABLE' : 'FIXED', percent, enabled: rule.mode !== 'VARIABLE' || override.enabled !== false };
@@ -48,17 +48,18 @@ export function calculateDynamicPrice({ mode = 'SALE_TO_MRP', salePrice = 0, mrp
     current *= additive ? (1 + step.percent / 100) : (1 - step.percent / 100);
     return {...step, before:two(before), amount:two(Math.abs(current-before)), after:two(current)};
   });
+  const roundedMrp=reverse?two(inputMrp):two(exGstMrp*(1+gst/100));
   return {
     mode: reverse ? 'MRP_TO_SALE' : 'SALE_TO_MRP',
     pricingStyle: additive ? 'ADDITIVE_V2' : 'LEGACY',
-    mrp: two(exGstMrp * (1 + gst / 100)),
-    mrpExGst: two(exGstMrp),
+    mrp: roundedMrp,
+    mrpExGst: two(roundedMrp/(1+gst/100)),
     salePrice: two(basic),
     saleIncludingGst: two(basic * (1 + gst / 100)),
     gstRate: gst,
     discountFactor: factor,
     discountSteps: trace,
     totalDiscount: two(exGstMrp - basic),
-    totalGst: two((additive ? exGstMrp : basic) * gst / 100),
+    totalGst: two(roundedMrp*gst/(100+gst)),
   };
 }

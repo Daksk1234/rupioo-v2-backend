@@ -300,7 +300,11 @@ router.get("/", async (req, res) => {
   const limit = Math.min(200, Math.max(10, Number(req.query.limit || 50)));
   const q = clean(req.query.q);
   const base = { tenantKey: req.auth.tenantKey, stage: { $ne: "DELETED" } };
-  if (req.query.stage) base.stage = upper(req.query.stage);
+  if (req.query.bucket === "converted") base.stage="CUSTOMER";
+  else if (req.query.bucket === "rejected") base.stage={$in:["REJECTED","CANCELLED"]};
+  else if (req.query.bucket === "followup") base.stage="FOLLOW_UP";
+  else if (req.query.bucket === "open") base.stage={$nin:["CUSTOMER","FOLLOW_UP","REJECTED","CANCELLED","DELETED"]};
+  else if (req.query.stage) base.stage = upper(req.query.stage);
   if (req.query.priority) base.priority = upper(req.query.priority);
   if (req.query.assignedUserId) base.assignedUserId = clean(req.query.assignedUserId);
   if (req.query.pincode) base.pincode = cleanPin(req.query.pincode);
@@ -485,6 +489,12 @@ router.get("/pincode-access/:pincode", async (req, res) => {
   } catch (e) { return fail(res, e.message, e.statusCode || 400); }
 });
 
+router.get("/creation-requests",async(req,res)=>{
+ const filter={tenantKey:req.auth.tenantKey,...(!isAdmin(req)?{requestedBy:req.auth.sub}:{})};
+ if(req.query.status)filter.status=upper(req.query.status);
+ const items=await LeadCreationRequest.find(filter).sort({createdAt:-1}).limit(200).lean();return ok(res,{items});
+});
+
 router.get("/creation-requests/mine", async (req, res) => {
   if (!isSalesPerson(req)) return fail(res, "Sales Person access required", 403);
   try {
@@ -562,11 +572,7 @@ router.post("/creation-requests", async (req, res) => {
       contactPerson: clean(req.body.contactPerson),
       whatsapp: cleanMobile(req.body.whatsapp),
       email: data.email,
-      source: clean(req.body.source),
-      sourceReference: clean(req.body.sourceReference),
       productInterest: productArray(req.body.productInterest),
-      priority: upper(req.body.priority || "NORMAL"),
-      note: clean(req.body.note || req.body.remarks),
       status: "PENDING",
     });
     return ok(res, { request }, "Lead creation request sent to Superadmin", 201);
@@ -578,13 +584,12 @@ router.put("/creation-requests/:id", async (req, res) => {
   const request = await LeadCreationRequest.findOne({ _id: req.params.id, tenantKey: req.auth.tenantKey, requestedBy: req.auth.sub });
   if (!request) return fail(res, "Creation request not found", 404);
   if (request.status !== "PENDING") return fail(res, "Only a pending request can be edited", 409);
-  for (const key of ["companyName","address","city","state","contactPerson","email","source","sourceReference","note"]) {
+  for (const key of ["companyName","address","city","state","contactPerson","email"]) {
     if (req.body[key] !== undefined) request[key] = clean(req.body[key]);
   }
   if (req.body.mobile !== undefined) request.mobile = cleanMobile(req.body.mobile);
   if (req.body.whatsapp !== undefined) request.whatsapp = cleanMobile(req.body.whatsapp);
   if (req.body.productInterest !== undefined) request.productInterest = productArray(req.body.productInterest);
-  if (req.body.priority !== undefined) request.priority = upper(req.body.priority);
   await request.save();
   return ok(res, { request }, "Creation request updated");
 });
@@ -640,10 +645,7 @@ router.post("/creation-requests/:id/review", async (req, res) => {
       pincode: request.pincode,
       city: request.city,
       state: request.state,
-      source: request.source || "SALESPERSON_REQUEST",
-      sourceReference: request.sourceReference || request.requestId,
       productInterest: request.productInterest || [],
-      priority: request.priority || "NORMAL",
       assignedUserId: String(requester._id),
       assignedAt: now,
       assignmentMode: "CREATION_REQUEST",
@@ -676,8 +678,8 @@ router.post("/auto-assign", async (req, res) => {
 router.get("/:id/conversion-prefill", async (req, res) => {
   const lead = await findVisibleLead(req, req.params.id);
   if (!lead) return fail(res, "Lead not found", 404);
-  if (["CANCELLED","DELETED"].includes(lead.stage)) return fail(res, `${lead.stage} lead cannot be converted`, 409);
-  return ok(res, { lead: lead.toObject(), prefill: leadPrefill(lead) });
+  if (["REJECTED","CANCELLED","DELETED"].includes(lead.stage)) return fail(res, `${lead.stage} lead cannot be converted`, 409);
+  return ok(res, { lead: lead.toObject(), prefill: {...leadPrefill(lead),...(lead.conversion?.draft||{})} });
 });
 
 router.get("/:id", async (req, res) => {
@@ -692,7 +694,8 @@ router.get("/:id", async (req, res) => {
 
 router.post("/", async (req, res) => {
   try {
-    let data = await fillGeo({ ...req.body, companyName: clean(req.body.companyName), mobile: cleanMobile(req.body.mobile), email: clean(req.body.email).toLowerCase() });
+    const allowed=Object.fromEntries(["companyName","contactPerson","mobile","whatsapp","email","address","pincode","city","state","productInterest"].filter(k=>req.body[k]!==undefined).map(k=>[k,req.body[k]]));
+    let data = await fillGeo({ ...allowed, companyName: clean(req.body.companyName), mobile: cleanMobile(req.body.mobile), email: clean(req.body.email).toLowerCase() });
     const missing = requiredLeadDataMissing(data);
     if (missing.length) return fail(res, `${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} required`, 400);
     const existing = await Lead.find({ tenantKey: req.auth.tenantKey, pincode: data.pincode, stage: { $ne: "CANCELLED" } }).select("companyName mobile address pincode").lean();
@@ -759,12 +762,8 @@ router.post("/bulk-upload", upload.single("file"), async (req, res) => {
       pincode,
       city: clean(valueFromRow(r, aliases.city)),
       state: clean(valueFromRow(r, aliases.state)),
-      source: clean(valueFromRow(r, aliases.source)) || "Bulk Upload",
-      sourceReference: clean(valueFromRow(r, aliases.sourceReference)),
       productInterest: productArray(valueFromRow(r, aliases.productInterest)),
-      priority: upper(valueFromRow(r, aliases.priority) || "NORMAL"),
-      note: clean(valueFromRow(r, aliases.note)),
-      bulkData: r,
+      bulkData: {},
     });
   }
   if (!parsed.length) return ok(res, { received: rows.length, inserted: 0, invalid: invalidRows.length, invalidRows, duplicates: [], unassigned: [], autoAssigned: [] }, "No valid lead rows found");
@@ -802,10 +801,7 @@ router.post("/bulk-upload", upload.single("file"), async (req, res) => {
       pincode: row.pincode,
       city: row.city || clean(pd?.city),
       state: row.state || clean(pd?.state),
-      source: row.source,
-      sourceReference: row.sourceReference,
       productInterest: row.productInterest,
-      priority: row.priority,
       bulkData: { ...row.bulkData, bulkBatchId: batchId, sourceRow: row.rowNo },
       assignedUserId: assignee ? String(assignee._id) : "",
       assignedAt: assignee ? now : undefined,
@@ -813,7 +809,7 @@ router.post("/bulk-upload", upload.single("file"), async (req, res) => {
       assignmentHistory: assignee ? [{ fromUserId: "", toUserId: String(assignee._id), at: now, by: req.auth.sub, reason: "BULK_PINCODE_AUTO_ASSIGN" }] : [],
       stage: assignee ? "ASSIGNED" : "NEW",
       lastActivityAt: now,
-      activities: row.note ? [{ type: "IMPORT_NOTE", outcome: "", note: row.note, at: now, userId: req.auth.sub }] : [],
+      activities: [],
     };
     docs.push(doc);
     if (cleanMobile(row.mobile).length !== 10) incompleteRows.push({ row: row.rowNo, companyName: row.companyName, pincode: row.pincode, reason: "Mobile No. required before conversion" });
@@ -847,30 +843,26 @@ router.post("/bulk-edit", async (req, res) => {
   const ids = Array.isArray(req.body?.selection?.ids) ? req.body.selection.ids.filter(Boolean) : [];
   if (!ids.length) return fail(res, "Select at least one lead", 400);
   const allowed = {};
-  if (req.body?.changes?.priority) allowed.priority = upper(req.body.changes.priority);
-  if (req.body?.changes?.nextFollowUpAt) allowed.nextFollowUpAt = new Date(req.body.changes.nextFollowUpAt);
-  if (req.body?.changes?.source !== undefined) allowed.source = clean(req.body.changes.source);
-  if (!Object.keys(allowed).length) return fail(res, "Enter Priority, Next Follow-up or Source to update", 400);
+  for(const key of ["contactPerson","email"])if(req.body.changes?.[key]!==undefined)allowed[key]=clean(req.body.changes[key]);
+  if (!Object.keys(allowed).length) return fail(res, "Enter Contact Person or Email to update", 400);
   const { filter } = await visibleLeadFilter(req, { tenantKey: req.auth.tenantKey, _id: { $in: ids }, stage: { $in: OPEN_STAGES } });
   const result = await Lead.updateMany(filter, { $set: { ...allowed, lastActivityAt: new Date() } });
   return ok(res, { matched: result.matchedCount, updated: result.modifiedCount }, `${result.modifiedCount} lead(s) updated`);
 });
 
-router.post("/bulk-delete", async (req, res) => {
-  const ids = Array.isArray(req.body?.selection?.ids) ? req.body.selection.ids.filter(Boolean) : [];
-  if (!ids.length) return fail(res, "Select at least one lead", 400);
-  const { filter } = await visibleLeadFilter(req, { tenantKey: req.auth.tenantKey, _id: { $in: ids }, stage: { $nin: ["CUSTOMER", "PENDING_VERIFICATION", "CANCELLED"] } });
-  const now = new Date();
-  const result = await Lead.updateMany(filter, { $set: { stage: "CANCELLED", cancellation: { reason: "BULK_CANCELLED", note: "Cancelled from Lead Master", cancelledAt: now, cancelledBy: req.auth.sub }, nextFollowUpAt: null, lastActivityAt: now } });
-  return ok(res, { deleted: 0, cancelled: result.modifiedCount }, `${result.modifiedCount} lead(s) marked Cancelled. Lead history was retained.`);
+router.post("/bulk-delete",async(req,res)=>{
+ const ids=(req.body.selection?.ids||[]).map(String);if(!ids.length)return fail(res,"Select leads",400);
+ const {filter}=await visibleLeadFilter(req,{tenantKey:req.auth.tenantKey,_id:{$in:ids},stage:{$nin:["PENDING_VERIFICATION","DELETED"]}});
+ const result=await Lead.updateMany(filter,{$set:{stage:"DELETED",nextFollowUpAt:null,lastActivityAt:new Date()}});
+ return ok(res,{deleted:result.modifiedCount},"Selected leads deleted");
 });
 
 router.put("/:id", async (req, res) => {
   const lead = await findVisibleLead(req, req.params.id);
   if (!lead) return fail(res, "Lead not found", 404);
-  if (terminalStages.has(lead.stage)) return fail(res, `${lead.stage} lead cannot be edited. Keep it for audit history.`, 409);
+  if (lead.stage === "DELETED") return fail(res,"Deleted lead cannot be edited",409);
   const oldPin = lead.pincode;
-  for (const key of ["companyName","contactPerson","email","address","city","state","source","sourceReference","priority","nextFollowUpAt"]) if (req.body[key] !== undefined) lead[key] = req.body[key];
+  for (const key of ["companyName","contactPerson","email","address","city","state"]) if (req.body[key] !== undefined) lead[key] = req.body[key];
   if (req.body.mobile !== undefined) lead.mobile = cleanMobile(req.body.mobile);
   if (req.body.whatsapp !== undefined) lead.whatsapp = cleanMobile(req.body.whatsapp);
   if (req.body.productInterest !== undefined) lead.productInterest = productArray(req.body.productInterest);
@@ -898,47 +890,20 @@ router.put("/:id", async (req, res) => {
   return ok(res, lead, "Lead updated");
 });
 
-router.post("/:id/activity", async (req, res) => {
-  const lead = await findVisibleLead(req, req.params.id);
-  if (!lead) return fail(res, "Lead not found", 404);
-  if (terminalStages.has(lead.stage)) return fail(res, `${lead.stage} lead is closed`, 409);
-  const now = new Date();
-  const next = req.body.nextFollowUpAt ? new Date(req.body.nextFollowUpAt) : undefined;
-  const type = upper(req.body.type || "FOLLOW_UP");
-  lead.activities.push({ type, outcome: clean(req.body.outcome), note: clean(req.body.note || req.body.outcome), at: now, userId: req.auth.sub, nextFollowUpAt: next });
-  lead.stage = upper(req.body.stage || "FOLLOW_UP");
-  lead.nextFollowUpAt = next;
-  lead.lastActivityAt = now;
-  await lead.save();
-  if (["CALL","WHATSAPP","FOLLOW_UP","OTHER"].includes(type)) {
-    await LeadVisit.create({
-      tenantKey: req.auth.tenantKey, leadObjectId: lead._id, leadId: lead.leadId,
-      salespersonId: String(req.auth.sub), type, visitAt: now,
-      outcome: clean(req.body.outcome), note: clean(req.body.note || req.body.outcome),
-      nextFollowUpAt: next, createdBy: req.auth.sub
-    });
-  }
-  return ok(res, lead, "Activity saved");
-});
-
-router.post("/:id/follow-up", async (req, res) => {
-  const lead = await findVisibleLead(req, req.params.id);
-  if (!lead) return fail(res, "Lead not found", 404);
-  if (terminalStages.has(lead.stage)) return fail(res, `${lead.stage} lead is closed`, 409);
-  const now = new Date();
-  const next = req.body.nextFollowUpAt ? new Date(req.body.nextFollowUpAt) : undefined;
-  const type = upper(req.body.type || "FOLLOW_UP");
-  const outcome = clean(req.body.outcome);
-  const note = clean(req.body.note);
-  const stage = upper(req.body.stage || (type === "CALL" ? "CONTACTED" : "FOLLOW_UP"));
-  lead.activities.push({ type, outcome, note, at: now, userId: req.auth.sub, nextFollowUpAt: next });
-  lead.stage = stage;
-  lead.nextFollowUpAt = next;
-  lead.lastActivityAt = now;
-  await lead.save();
-  if (["CALL","WHATSAPP","FOLLOW_UP","OTHER"].includes(type)) await LeadVisit.create({ tenantKey: req.auth.tenantKey, leadObjectId: lead._id, leadId: lead.leadId, salespersonId: String(req.auth.sub), type, visitAt: now, outcome, note, nextFollowUpAt: next, createdBy: req.auth.sub });
-  return ok(res, lead, "Follow-up saved");
-});
+async function saveLeadFollowUp(req,res){
+ const lead=await findVisibleLead(req,req.params.id);if(!lead)return fail(res,"Lead not found",404);
+ if(["CUSTOMER","DELETED"].includes(lead.stage))return fail(res,"This lead is closed",409);
+ const type=upper(req.body.type||"FOLLOW_UP"),note=clean(req.body.note||req.body.outcome),outcome=clean(req.body.outcome);
+ if(!["CALL","WHATSAPP","FOLLOW_UP","OTHER"].includes(type))return fail(res,"Invalid follow-up type",400);
+ if(!note)return fail(res,"Follow-up remarks are required",400);
+ const now=new Date(),requestId=clean(req.body.requestId),duplicate=requestId?{requestId}:{type,note,userId:req.auth.sub,at:{$gte:new Date(now.getTime()-2000)}};
+ const activity={type,note,outcome,at:now,userId:req.auth.sub,...(requestId?{requestId}:{})};
+ const result=await Lead.updateOne({_id:lead._id,tenantKey:req.auth.tenantKey,stage:{$nin:["CUSTOMER","DELETED"]},activities:{$not:{$elemMatch:duplicate}}},{$push:{activities:activity},$set:{stage:["REJECTED","CANCELLED"].includes(lead.stage)?"REJECTED":"FOLLOW_UP",lastActivityAt:now},$unset:{nextFollowUpAt:1}});
+ if(result.modifiedCount)await LeadVisit.create({tenantKey:req.auth.tenantKey,leadObjectId:lead._id,leadId:lead.leadId,salespersonId:String(req.auth.sub),type,visitAt:now,note,outcome,createdBy:req.auth.sub});
+ return ok(res,await findVisibleLead(req,req.params.id),result.modifiedCount?"Follow-up saved":"Follow-up already saved");
+}
+router.post("/:id/activity",saveLeadFollowUp);
+router.post("/:id/follow-up",saveLeadFollowUp);
 
 router.post("/:id/visit", async (req, res) => {
   const lead = await findVisibleLead(req, req.params.id);
@@ -967,7 +932,7 @@ router.post("/:id/visit", async (req, res) => {
     createdBy: req.auth.sub,
   });
   lead.activities.push({ type: "VISIT", outcome: visit.outcome, note: visit.note, at: now, userId: req.auth.sub, nextFollowUpAt: next, otpVerified: visit.otpVerified, gpsVerified });
-  lead.stage = upper(req.body.stage || "VISITED");
+  lead.stage = "FOLLOW_UP";
   lead.lastVisitAt = now;
   lead.lastActivityAt = now;
   lead.visitCount = Number(lead.visitCount || 0) + 1;
@@ -981,7 +946,8 @@ router.post("/:id/reject", async (req, res) => {
   const lead = await findVisibleLead(req, req.params.id);
   if (!lead) return fail(res, "Lead not found", 404);
   if (["CUSTOMER","PENDING_VERIFICATION","DELETED"].includes(lead.stage)) return fail(res, "This lead cannot be rejected now", 409);
-  const reason = clean(req.body.reason || req.body.note || "Rejected");
+  const reason = clean(req.body.reason);
+  if(!reason)return fail(res,"Select a rejection reason",400);
   const now = new Date();
   lead.stage = "REJECTED";
   lead.activities.push({ type: "REJECTED", outcome: reason, note: clean(req.body.note), at: now, userId: req.auth.sub });
@@ -999,20 +965,30 @@ router.post("/:id/cancel", async (req, res) => {
   const reason = clean(req.body.reason);
   if (!reason) return fail(res, "Cancellation reason is required", 400);
   const now = new Date();
-  lead.stage = "CANCELLED";
+  lead.stage = "REJECTED";
   lead.cancellation = { reason, note: clean(req.body.note), cancelledAt: now, cancelledBy: req.auth.sub };
-  lead.activities.push({ type: "CANCELLED", outcome: reason, note: clean(req.body.note), at: now, userId: req.auth.sub });
+  lead.activities.push({ type: "REJECTED", outcome: reason, note: clean(req.body.note), at: now, userId: req.auth.sub });
   lead.nextFollowUpAt = undefined;
   lead.lastActivityAt = now;
   await lead.save();
-  return ok(res, lead, "Lead cancelled and retained in history");
+  return ok(res, lead, "Lead rejected and retained in history");
+});
+
+router.put("/:id/conversion-draft",async(req,res)=>{
+ const lead=await findVisibleLead(req,req.params.id);if(!lead)return fail(res,"Lead not found",404);
+ if(["CUSTOMER","REJECTED","CANCELLED","DELETED","PENDING_VERIFICATION"].includes(lead.stage))return fail(res,"This lead cannot save a conversion draft",409);
+ const draft={...req.body};for(const key of ["password","_id","__v","tenantKey","gstApiVerified"])delete draft[key];
+ await Lead.updateOne({_id:lead._id,tenantKey:req.auth.tenantKey,stage:{$nin:["CUSTOMER","REJECTED","CANCELLED","DELETED","PENDING_VERIFICATION"]}},{$set:{"conversion.draft":draft,"conversion.status":"DRAFT",stage:"CONVERSION_IN_PROGRESS"}});
+ return ok(res,{saved:true},"Draft saved");
 });
 
 router.post("/:id/start-conversion", async (req, res) => {
   const lead = await findVisibleLead(req, req.params.id);
   if (!lead) return fail(res, "Lead not found", 404);
-  if (["CANCELLED","DELETED"].includes(lead.stage)) return fail(res, `${lead.stage} lead cannot be converted`, 409);
+  if (["REJECTED","CANCELLED","DELETED"].includes(lead.stage)) return fail(res, `${lead.stage} lead cannot be converted`, 409);
   if (lead.stage === "CUSTOMER") return fail(res, "Lead is already an active customer", 409);
+  if(lead.stage==="PENDING_VERIFICATION")return fail(res,"Customer conversion is awaiting approval",409);
+  if(lead.conversion?.status==="DRAFT")return ok(res,{lead,prefill:{...leadPrefill(lead),...(lead.conversion?.draft||{})},customerUrl:`/dms/customers?leadId=${encodeURIComponent(lead.leadId)}`},"Resume customer onboarding");
   const now = new Date();
   lead.stage = "CONVERSION_IN_PROGRESS";
   lead.conversion = { ...(lead.conversion?.toObject?.() || lead.conversion || {}), status: "DRAFT", startedAt: lead.conversion?.startedAt || now, startedBy: req.auth.sub };
@@ -1071,9 +1047,7 @@ router.delete("/all", async (req, res) => {
 router.delete("/:id", async (req, res) => {
   const lead = await findVisibleLead(req, req.params.id);
   if (!lead) return fail(res, "Lead not found", 404);
-  if (["CUSTOMER","PENDING_VERIFICATION"].includes(lead.stage)) {
-    return fail(res, "Converted or conversion-pending leads cannot be deleted", 409);
-  }
+  if (lead.stage === "PENDING_VERIFICATION") return fail(res,"Review the pending customer conversion before deleting this lead",409);
 
   // Keep the old hard-delete behaviour for an untouched Admin-created NEW
   // lead; every worked lead is soft-deleted so its audit history is preserved.

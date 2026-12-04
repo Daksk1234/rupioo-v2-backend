@@ -1,3 +1,4 @@
+import {lookupCustomerGst} from "../services/customerGstLookupService.js";
 import express from "express";
 import crypto from "node:crypto";
 import multer from "multer";
@@ -243,15 +244,25 @@ router.post("/transporters",async(req,res)=>{
 });
 
 router.post("/transporters/bulk-upload",upload.single("file"),async(req,res)=>{
-  if(!req.file?.buffer)return fail(res,"Excel/CSV file is required",400);let rows;try{rows=readRows(req.file.buffer);}catch{return fail(res,"Unable to read Excel/CSV file",400);}if(!rows.length)return fail(res,"Uploaded file has no rows",400);
-  const fields=[{key:"name",label:"Transporter Name",required:true},{key:"gstin",label:"GSTIN"},{key:"pan",label:"PAN"},{key:"stationName",label:"Station Name"},{key:"stationType",label:"Station Type"},{key:"address",label:"Station Address"},{key:"pincode",label:"Pincode"},{key:"contactName",label:"Contact Person"},{key:"designation",label:"Designation"},{key:"phone",label:"Phone"},{key:"email",label:"Email"},{key:"paymentTerms",label:"Payment Terms"},{key:"freightNotes",label:"Freight Notes"},{key:"status",label:"Status"}];
-  const cols=resolveColumns(rows[0],fields);if(!cols.name)return fail(res,"Missing column: Transporter Name",400);const errors=[];let inserted=0,updated=0;
-  for(let i=0;i<rows.length;i++){
-    const r={};for(const f of fields){const v=valueFor(rows[i],cols[f.key],f.type);if(v!==undefined&&v!=="")r[f.key]=v;}if(!r.name){if(errors.length<100)errors.push({row:i+2,error:"Transporter Name is required"});continue;}
-    const stations=r.stationName?[{name:r.stationName,type:upper(r.stationType||"BOTH"),address:r.address||"",pincode:String(r.pincode||""),contacts:(r.contactName||r.phone)?[{name:r.contactName||"",designation:r.designation||"",phone:r.phone||"",email:r.email||"",active:true}]:[]}]:[];
-    try{const global=await ensureGlobalTransporterFromCompany({name:r.name,stations});const filter=r.gstin?{tenantKey:req.auth.tenantKey,gstin:upper(r.gstin)}:{tenantKey:req.auth.tenantKey,name:r.name};const result=await Transporter.updateOne(filter,{$set:{tenantKey:req.auth.tenantKey,globalTransporterId:global.globalTransporterId,name:r.name,gstin:upper(r.gstin),pan:upper(r.pan),stations,paymentTerms:r.paymentTerms||"",freightNotes:r.freightNotes||"",status:upper(r.status||"ACTIVE"),updatedAt:new Date()},$setOnInsert:{createdAt:new Date()}},{upsert:true});if(result.upsertedCount)inserted++;else if(result.modifiedCount)updated++;}catch(e){if(errors.length<100)errors.push({row:i+2,error:e.message});}
-  }
-  ok(res,{received:rows.length,valid:rows.length-errors.length,inserted,updated,invalid:errors.length,errors},"Transporter bulk upload completed");
+ if(!req.file?.buffer)return fail(res,"Excel/CSV file is required",400);
+ let rows;try{rows=readRows(req.file.buffer,{preserveText:true})}catch{return fail(res,"Unable to read file",400)}
+ if(!rows.length)return fail(res,"No rows found",400);
+ const fields=[{key:"name",label:"Transporter Name"},{key:"gstin",label:"GST No.",aliases:["GSTIN","GST Number"]},{key:"address",label:"Address",aliases:["Station Address"]},{key:"contactPerson",label:"Contact Person",aliases:["contactName"]},{key:"mobile",label:"Contact No.",aliases:["phone","mobile","Contact Number"]},{key:"pincodes",label:"Pincode",aliases:["Pincodes","Service Pincodes"]}],cols=resolveColumns(rows[0],fields);
+ let inserted=0,updated=0;const errors=[];
+ // A small concurrency limit keeps provider requests and database writes bounded.
+ const processRow=async(raw,index)=>{try{
+   const row=Object.fromEntries(fields.map(f=>[f.key,valueFor(raw,cols[f.key])||""]));
+   if(!row.name)throw new Error("Transporter Name is required");
+   const pins=[...new Set(row.pincodes.split(/[,;\s]+/).filter(Boolean))];
+   if(!pins.length||pins.some(p=>!/^\d{6}$/.test(p)))throw new Error("Enter six-digit pincodes separated by commas or semicolons");
+   if(row.gstin){const gst=await lookupCustomerGst(row.gstin);row.address=row.address||gst.principalAddress||"";}
+   const payload=await transporterPayloadWithCompanyBase(req.auth.tenantKey,{name:row.name,gstin:upper(row.gstin),address:row.address,contactPerson:row.contactPerson,mobile:row.mobile,status:"ACTIVE",stations:[{servicePincodes:pins}]});
+   const global=await ensureGlobalTransporterFromCompany(payload);
+   const result=await Transporter.updateOne({tenantKey:req.auth.tenantKey,...(row.gstin?{gstin:upper(row.gstin)}:{name:row.name})},{$set:{...payload,globalTransporterId:global.globalTransporterId},$setOnInsert:{tenantKey:req.auth.tenantKey}},{upsert:true,runValidators:true});
+   if(result.upsertedCount)inserted++;else updated++;
+ }catch(e){errors.push({row:index+2,error:e.message})}};
+ for(let index=0;index<rows.length;index+=4)await Promise.all(rows.slice(index,index+4).map((row,offset)=>processRow(row,index+offset)));
+ return ok(res,{received:rows.length,valid:inserted+updated,inserted,updated,invalid:errors.length,errors},"Transporter upload completed");
 });
 router.post("/transporters/bulk-edit",async(req,res)=>{const ids=(req.body.selection?.ids||[]).filter(Boolean);if(!ids.length)return fail(res,"Select at least one transporter",400);const allowed=["paymentTerms","freightNotes","status"];const changes={};for(const k of allowed)if(req.body.changes?.[k]!==undefined&&req.body.changes[k]!=="")changes[k]=k==="status"?upper(req.body.changes[k]):req.body.changes[k];if(!Object.keys(changes).length)return fail(res,"Enter at least one value to change",400);const result=await Transporter.updateMany({_id:{$in:ids},tenantKey:req.auth.tenantKey},{$set:changes});ok(res,{matched:result.matchedCount,updated:result.modifiedCount},`${result.modifiedCount} transporter(s) updated`);});
 async function hardDeleteLocalTransporters(tenantKey, ids = []) {

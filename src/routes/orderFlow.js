@@ -738,8 +738,6 @@ router.get("/orders/:id/invoice-draft", async (req, res) => {
         productId: x.productId, sku: x.sku, nameSnapshot: x.nameSnapshot, qty: available,
         unit: x.unit, packingUnit: x.packingUnit, qtyInBag: x.qtyInBag,
         saleRate: x.rate, // retain the previous field for existing API consumers
-        // Grade and optional Disc are independent. The basic rate sent to
-        // Invoice already reflects the grade exactly once.
         ...orderItemInvoicePrice(x), gstRate: x.gstRateSnapshot,
       };
     }).filter((x) => x.qty > 0);

@@ -10,7 +10,7 @@ const clean = value => String(value ?? '').trim();
 export const RECEIVED_RESOURCE = 'cheque-control-received';
 
 let uniqueIndexPromise;
-function ensureUniqueLinkedCheque() {
+export function ensureUniqueLinkedCheque() {
   if (!uniqueIndexPromise) uniqueIndexPromise = GenericRecord.collection.createIndex(
     { tenantKey: 1, app: 1, resource: 1, reference: 1 },
     { name: 'unique_collection_hub_cheque_receipt', unique: true,

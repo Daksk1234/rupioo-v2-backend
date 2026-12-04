@@ -1,8 +1,9 @@
+import {hsnRateOnDate, validateRateSchedule} from "../services/hsnRateHistory.js";
 import express from "express";
 import multer from "multer";
 import XLSX from "xlsx";
 import crypto from "node:crypto";
-import { Plan, Pincode, Hsn, IfscMaster, GlobalTransporterMaster, GlobalTransporterStation, GlobalTransporterLane, Unit, AccountTemplate, Barcode, Branding } from "../models/index.js";
+import { Plan, Pincode, Hsn, IfscMaster, GlobalCustomer, GlobalTransporterMaster, GlobalTransporterStation, GlobalTransporterLane, Unit, AccountTemplate, Barcode, Branding } from "../models/index.js";
 import { ok, fail, pageMeta } from "../utils/http.js";
 import { requireAuth } from "../middleware/auth.js";
 import { requireMaster } from "../middleware/permission.js";
@@ -10,6 +11,31 @@ import { readRows, resolveColumns, valueFor, cleanText } from "../utils/bulkSpre
 
 const router = express.Router();
 router.use(requireAuth, requireMaster);
+
+// Registry identities live in the shared GlobalCustomer collection, not in
+// tenant-scoped GenericRecord rows used by the generic MASTER screens.
+router.get("/customers", async (req, res) => {
+  const positiveInteger = (value, fallback) => {
+    const number = Number(value);
+    return Number.isSafeInteger(number) && number > 0 ? number : fallback;
+  };
+  const page = positiveInteger(req.query.page, 1);
+  const limit = Math.min(200, positiveInteger(req.query.limit, 50));
+  const q = String(req.query.q || "").trim();
+  const filter = {};
+  if (q) {
+    const search = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+    filter.$or = ["hiddenId", "legalName", "tradeName", "gstins.profile.legalName", "gstins.profile.tradeName", "pan", "gstins.value", "aadhaarMasked", "mobiles.value", "emails.value", "registeredAddress"]
+      .map(field => ({[field]:search}));
+  }
+  const [items, total] = await Promise.all([
+    GlobalCustomer.find(filter)
+      .select("hiddenId legalName tradeName customerType gstins pan aadhaarMasked mobiles emails registeredAddress globalHealth linkedTenants createdAt updatedAt")
+      .sort({updatedAt:-1, _id:-1}).skip((page-1)*limit).limit(limit).lean(),
+    GlobalCustomer.countDocuments(filter),
+  ]);
+  return ok(res, {items, meta:pageMeta(page, limit, total)});
+});
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -667,7 +693,7 @@ const crud = (path, Model, options={}) => {
       Model.find(filter).sort({createdAt:-1}).skip((page-1)*limit).limit(limit).lean(),
       Model.countDocuments(filter)
     ]);
-    return ok(res,{items,meta:pageMeta(page,limit,total)});
+    return ok(res,{items:options.mapItem?items.map(options.mapItem):items,meta:pageMeta(page,limit,total)});
   });
   router.post(path, async (req,res)=> {
     try{return ok(res, await Model.create(req.body), "Created", 201);}
@@ -675,6 +701,7 @@ const crud = (path, Model, options={}) => {
   });
   router.put(`${path}/:id`, async (req,res)=> {
     const current=await Model.findById(req.params.id); if(!current)return fail(res,"Record not found",404);
+    if(options.validateUpdate){const error=options.validateUpdate(current,req.body);if(error)return fail(res,error,400);}
     if(options.protectLocked && current.locked){
       const allowed=options.lockedEditable||[]; const payload={}; for(const k of allowed)if(req.body[k]!==undefined)payload[k]=req.body[k];
       return ok(res,await Model.findByIdAndUpdate(req.params.id,payload,{new:true,runValidators:true}),"Updated");
@@ -691,7 +718,27 @@ const crud = (path, Model, options={}) => {
 
 const upper=v=>clean(v).toUpperCase();
 crud("/plans", Plan,{searchFields:["name","code"]});
-crud("/hsn", Hsn,{searchFields:["code","description"],bulk:{
+router.post("/hsn/rate-schedules",async(req,res)=>{
+  try{
+    const {codes,gstRate,cessRate,effectiveFrom}=validateRateSchedule(req.body);
+    const records=await Hsn.find({code:{$in:codes},status:{$ne:"INACTIVE"}}).lean();
+    const found=new Set(records.map(row=>row.code)),missing=codes.filter(code=>!found.has(code));
+    if(missing.length)return fail(res,`HSN codes not found: ${missing.join(", ")}`,400);
+    await Hsn.bulkWrite(records.map(row=>({updateOne:{filter:{_id:row._id},update:[{$set:{rateHistory:{$concatArrays:[{$filter:{input:{$ifNull:["$rateHistory",[]]},as:"rate",cond:{$ne:["$$rate.effectiveFrom",effectiveFrom]}}},[{$literal:{effectiveFrom,gstRate,cessRate:cessRate??hsnRateOnDate(row,effectiveFrom).cessRate??0,changedBy:String(req.auth.sub),changedAt:new Date()}}]]}}}]}})));
+    return ok(res,{updated:records.length,effectiveFrom,gstRate},"GST rate schedule saved");
+  }catch(error){return fail(res,error.message,400);}
+});
+router.get("/hsn/search-many",async(req,res)=>{
+  const tokens=String(req.query.q||"").split(/[\s,;]+/).map(s=>s.trim()).filter(Boolean).slice(0,500);
+  const filter={status:{$ne:"INACTIVE"}};
+  if(tokens.length)filter.$or=tokens.map(value=>({code:new RegExp(`^${value.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")}`,"i")}));
+  const rows=await Hsn.find(filter).sort({code:1}).limit(500).lean();
+  return ok(res,{items:rows.map(row=>hsnRateOnDate(row,req.query.date))});
+});
+crud("/hsn", Hsn,{searchFields:["code","description"],mapItem:row=>hsnRateOnDate(row),validateUpdate:(current,body)=>{
+  if(body.rateHistory!==undefined || (body.gstRate!==undefined&&Number(body.gstRate)!==Number(current.gstRate)) || (body.cessRate!==undefined&&Number(body.cessRate)!==Number(current.cessRate||0)))return "Use Schedule GST changes with an effective date to change GST or cess";
+  return "";
+},bulk:{
   fields:[
     {key:"code",label:"HSN No",aliases:["hsn","hsn no","hsn number","code"],required:true,transform:upper},
     {key:"description",label:"Product Description",aliases:["description","product description","product"],required:true},
@@ -699,7 +746,7 @@ crud("/hsn", Hsn,{searchFields:["code","description"],bulk:{
     {key:"cessRate",label:"Cess",aliases:["cess %","cess rate","cess rate %"],required:true}
   ],
   uniqueKeys:["code"],
-  bulkEditable:["title","description","gstRate","cessRate"],
+  bulkEditable:["title","description"],
   returnRejectedRows:true,
   rejectFileDuplicates:true,
   duplicateError:"Duplicate HSN No in uploaded file",

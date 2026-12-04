@@ -27,8 +27,8 @@ async function bottomRoleForDepartment(tenantKey, departmentId) {
 }
 
 // Customer/lead pincode ownership is always assigned to the ranked
-// SALES_PERSON Role. CUSTOMER is structural only and, when present, must sit
-// immediately below SALES_PERSON. Other departments are never accidentally
+// SALES_PERSON Role, which is the final real rank. Ignore legacy CUSTOMER
+// placeholders. Other departments are never accidentally
 // treated as customer-assignment departments merely because they have roles.
 async function assignmentRoleForDepartment(tenantKey, departmentId) {
   const roles = await Role.find({ tenantKey, departmentId, status: "ACTIVE", hierarchyOrder: { $gt: 0 } })
@@ -39,8 +39,8 @@ async function assignmentRoleForDepartment(tenantKey, departmentId) {
   const salesPerson = roles.find((r) => String(r.code || "").toUpperCase() === "SALES_PERSON");
   if (!salesPerson) return null;
 
-  const customer = roles.find((r) => String(r.code || "").toUpperCase() === "CUSTOMER");
-  if (customer && Number(customer.hierarchyOrder) !== Number(salesPerson.hierarchyOrder) + 1) return null;
+  const ranked = roles.filter(r => String(r.code || "").toUpperCase() !== "CUSTOMER");
+  if (String(ranked.at(-1)?._id) !== String(salesPerson._id)) return null;
   return salesPerson;
 }
 

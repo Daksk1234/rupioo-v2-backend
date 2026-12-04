@@ -1,10 +1,11 @@
+import {accountTypeLabel} from "../utils/accountTypeLabel.js";
 import express from "express";
 import mongoose from "mongoose";
 import crypto from "crypto";
 import bcrypt from "bcryptjs";
 import multer from "multer";
 import XLSX from "xlsx";
-import { Role, Group, User, Plan, CompanyProfile, CompanyLedger, AccountTemplate, PlatformPayment, DesignationTemplate, BranchOffice, Department, PincodeAssignment, Pincode, CustomerLink, GenericRecord } from "../models/index.js";
+import { Lead, Role, Group, User, Plan, CompanyProfile, CompanyLedger, AccountTemplate, PlatformPayment, DesignationTemplate, BranchOffice, Department, PincodeAssignment, Pincode, CustomerLink, GenericRecord } from "../models/index.js";
 import { requireAuth } from "../middleware/auth.js";
 import { prepareFinancialYears, removeEmptyFinancialYearDatabases } from "../services/companyFinancialYearManagement.js";
 import { ok, fail, pageMeta } from "../utils/http.js";
@@ -21,7 +22,8 @@ import { DEFAULT_LEDGER_LIBRARY, flattenLedgerLibrary, normalizeLedgerLibraryNam
 import { defaultRoleTemplates, MASTER_TEMPLATE_TENANT } from "../config/defaultRoleTemplates.js";
 import { tenantFinancialYears, userReferenceDetails } from "../services/referenceIntegrityService.js";
 import { resolveBankDetails } from "../services/ifscMasterService.js";
-import { reassignOpenLeadsForPincodes } from "../services/leadAssignmentService.js";
+import { buildLeadAssignmentPlan, reassignOpenLeadsForPincodes } from "../services/leadAssignmentService.js";
+import { autoAssignCustomersByPincode } from "../services/customerAssignmentService.js";
 import {validateCollectorPincodes,collectorTerritoryFilter} from '../services/collectorTerritoryService.js';
 import {COLLECTOR_WORKFLOW_VERSION} from '../services/collectorWorkflowVersion.js';
 import { ensureSystemCashAccount, isSystemCashRecord } from "../services/systemCashAccountService.js";
@@ -1016,6 +1018,8 @@ router.delete("/groups/:id", async (req,res) => {
 router.get("/users", async (req,res) => {
   const tenantKey=await tenantFilter(req), page=Number(req.query.page||1), limit=Math.min(200,Number(req.query.limit||50)), q=String(req.query.q||"").trim();
   const filter={tenantKey};
+  if(req.query.kind==="users")filter.role={$ne:"LEDGER_ACCOUNT"};
+  if(req.query.kind==="ledgers")filter.role="LEDGER_ACCOUNT";
   if(req.query.departmentId){
     if(!/^[a-f0-9]{24}$/i.test(String(req.query.departmentId)))return fail(res,"Invalid Department ID",400);
     filter.departmentId=req.query.departmentId;
@@ -1039,7 +1043,7 @@ const userDownloadColumns=[
   {key:"fatherName",label:"Father Name"},{key:"fatherMobile",label:"Father Mobile Number",text:true},{key:"motherMobile",label:"Mother Mobile Number",text:true},{key:"drivingLicenseNumber",label:"Driving License Number"},{key:"aadhaar",label:"Aadhaar Number",text:true},{key:"pan",label:"PAN Number"},
   {key:"ifsc",label:"IFSC Code",text:true},{key:"bankName",label:"Bank Name"},{key:"bankBranchName",label:"Branch / Area"},{key:"bankAddress",label:"Bank Address"},{key:"bankCity",label:"Bank City"},{key:"bankState",label:"Bank State"},{key:"bankContactNo",label:"Bank Contact",text:true},{key:"bankAccountNumber",label:"Account Number",text:true},{key:"bankAccountName",label:"Account Name"},
   {key:"pincode",label:"Pin Code",text:true},{key:"area",label:"Area / Post Office"},{key:"city",label:"City"},{key:"district",label:"District"},{key:"state",label:"State"},{key:"country",label:"Country"},{key:"address",label:"Address"},
-  {key:"roleId",label:"Role ID"},{key:"departmentId",label:"Department ID"},{key:"assignedToUserId",label:"Assigned To User ID"},{key:"branchId",label:"Branch ID"},{key:"designation",label:"Designation"},{key:"appointmentDate",label:"Appointment Date"},{key:"salary",label:"Base Salary / Month"},{key:"pfPercentage",label:"PF Percentage"},
+  {key:"roleId",label:"Role"},{key:"departmentId",label:"Department"},{key:"assignedToUserId",label:"Assigned To"},{key:"branchId",label:"Branch"},{key:"designation",label:"Designation"},{key:"appointmentDate",label:"Appointment Date"},{key:"salary",label:"Base Salary / Month"},{key:"pfPercentage",label:"PF Percentage"},
   {key:"openingFinancialYear",label:"Opening Financial Year"},{key:"openingBalance",label:"Opening Balance"},{key:"openingBalanceType",label:"O/P Balance Type"},{key:"ledgerName",label:"Ledger Name"},{key:"status",label:"Status"},{key:"loginEnabled",label:"System Login"},
   {key:"lastWorkingFirmName",label:"Last Working Firm Name"},{key:"lastWorkingProfileName",label:"Last Working Profile Name"},{key:"lastWorkingAddress",label:"Last Working Address"},{key:"lastWorkingContactNumber",label:"Last Working Contact Number",text:true},{key:"references",label:"References JSON"}
 ];
@@ -1063,16 +1067,101 @@ router.get("/users/export-data.xlsx",async(req,res)=>{
   if(String(req.auth?.role||"").toUpperCase()!=="SUPERADMIN")return fail(res,"Superadmin access required",403);
   try{
     const tenantKey=await tenantFilter(req);
-    const docs=await User.find({tenantKey}).select("-passwordHash -aadhaarHash -coveragePincodes").populate("roleId","name code hierarchyOrder departmentId").populate("departmentId","name code status").populate("assignedToUserId","name role designation").populate("branchId","name branchCode").sort({createdAt:-1}).lean();
+    const docs=await User.find({tenantKey,role:{$ne:"LEDGER_ACCOUNT"}}).select("-passwordHash -aadhaarHash -coveragePincodes").populate("roleId","name code hierarchyOrder departmentId").populate("departmentId","name code status").populate("assignedToUserId","name role designation").populate("branchId","name branchCode").sort({createdAt:-1}).lean();
     const idText=v=>String(v?._id||v||"");
     const rows=docs.map(u=>{const ledger=(u.accountingMappings||[]).find(x=>x?.status!=="INACTIVE")||(u.accountingMappings||[])[0]||{};return {
-      name:u.name||"",tallyAccountTypeCode:u.tallyAccountTypeCode||"",dateOfBirth:exportDateText(u.dateOfBirth),mobile:u.mobile||"",email:u.email||"",password:"",fatherName:u.fatherName||"",fatherMobile:u.fatherMobile||"",motherMobile:u.motherMobile||"",drivingLicenseNumber:u.drivingLicenseNumber||"",aadhaar:"",pan:u.pan||"",ifsc:u.bankDetails?.ifsc||"",bankName:u.bankDetails?.bankName||"",bankBranchName:u.bankDetails?.branchName||u.bankDetails?.branchArea||"",bankAddress:u.bankDetails?.bankAddress||"",bankCity:u.bankDetails?.city||"",bankState:u.bankDetails?.state||"",bankContactNo:u.bankDetails?.contactNo||"",bankAccountNumber:u.bankDetails?.accountNumber||"",bankAccountName:u.bankDetails?.accountName||"",pincode:u.pincode||"",area:u.area||"",city:u.city||"",district:u.district||"",state:u.state||"",country:u.country||"India",address:u.address||"",roleId:idText(u.roleId),departmentId:idText(u.departmentId),assignedToUserId:idText(u.assignedToUserId),branchId:idText(u.branchId),designation:u.designation||"",appointmentDate:exportDateText(u.appointmentDate),salary:u.salary??"",pfPercentage:u.pfPercentage??"",openingFinancialYear:u.openingFinancialYear||ledger.financialYear||"",openingBalance:u.openingBalance??ledger.openingBalance??"",openingBalanceType:u.openingBalanceType||ledger.openingBalanceType||"",ledgerName:ledger.ledgerName||"",status:u.status||"",loginEnabled:u.loginEnabled===false?"NO":"YES",lastWorkingFirmName:u.lastWorkingDetails?.firmName||"",lastWorkingProfileName:u.lastWorkingDetails?.profileName||"",lastWorkingAddress:u.lastWorkingDetails?.address||"",lastWorkingContactNumber:u.lastWorkingDetails?.contactNumber||"",references:JSON.stringify(u.references||[])
+      name:u.name||"",tallyAccountTypeCode:accountTypeLabel(u.tallyAccountTypeName||u.tallyAccountTypeCode,DEFAULT_TALLY_ACCOUNT_TYPES),dateOfBirth:exportDateText(u.dateOfBirth),mobile:u.mobile||"",email:u.email||"",password:"",fatherName:u.fatherName||"",fatherMobile:u.fatherMobile||"",motherMobile:u.motherMobile||"",drivingLicenseNumber:u.drivingLicenseNumber||"",aadhaar:"",pan:u.pan||"",ifsc:u.bankDetails?.ifsc||"",bankName:u.bankDetails?.bankName||"",bankBranchName:u.bankDetails?.branchName||u.bankDetails?.branchArea||"",bankAddress:u.bankDetails?.bankAddress||"",bankCity:u.bankDetails?.city||"",bankState:u.bankDetails?.state||"",bankContactNo:u.bankDetails?.contactNo||"",bankAccountNumber:u.bankDetails?.accountNumber||"",bankAccountName:u.bankDetails?.accountName||"",pincode:u.pincode||"",area:u.area||"",city:u.city||"",district:u.district||"",state:u.state||"",country:u.country||"India",address:u.address||"",roleId:u.roleId?.name||u.role||"",departmentId:u.departmentId?.name||u.department||"",assignedToUserId:u.assignedToUserId?.name||"",branchId:u.branchId?.name||u.branch||"",designation:u.designation||"",appointmentDate:exportDateText(u.appointmentDate),salary:u.salary??"",pfPercentage:u.pfPercentage??"",openingFinancialYear:u.openingFinancialYear||ledger.financialYear||"",openingBalance:u.openingBalance??ledger.openingBalance??"",openingBalanceType:u.openingBalanceType||ledger.openingBalanceType||"",ledgerName:ledger.ledgerName||"",status:u.status||"",loginEnabled:u.loginEnabled===false?"NO":"YES",lastWorkingFirmName:u.lastWorkingDetails?.firmName||"",lastWorkingProfileName:u.lastWorkingDetails?.profileName||"",lastWorkingAddress:u.lastWorkingDetails?.address||"",lastWorkingContactNumber:u.lastWorkingDetails?.contactNumber||"",references:JSON.stringify((u.references||[]).map(({name,relation,mobile})=>({name,relation,mobile})))
     }});
     const buffer=buildAccessExportWorkbook(userDownloadColumns,rows,"Users");
     res.setHeader("Content-Type","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
     res.setHeader("Content-Disposition",`attachment; filename="users-data-${new Date().toISOString().slice(0,10)}.xlsx"`);
     return res.send(buffer);
   }catch(e){return fail(res,e.message||"Unable to export users",500);}
+});
+
+
+function defaultPersonPassword(name,dateOfBirth){const date=new Date(dateOfBirth),explicit=String(dateOfBirth||"").match(/(?:^|\D)((?:19|20)\d{2})(?:\D|$)/);const year=explicit?.[1]||(!Number.isNaN(date.getTime())?String(date.getFullYear()):"");return String(name||"").replace(/[^a-zA-Z]/g,"").slice(0,4)+year;}
+const protectedPerson=user=>user&&(user.systemManaged===true||user.role==="SUPERADMIN"||isSystemCashRecord(user));
+async function invokeUserHandler(handler,req,body,params={}){
+ let code=200,response;
+ const capture={status(value){code=value;return this},json(value){response=value;return this}};
+ await handler({...req,body,params},capture);
+ if(code>=400||response?.ok===false)throw new Error(response?.message||"Unable to save record");
+ return response?.data;
+}
+async function personBulkContext(tenantKey){
+ const [roles,departments,branches,users]=await Promise.all([Role.find({tenantKey,status:"ACTIVE"}).lean(),Department.find({tenantKey:{$in:[tenantKey,MASTER_DEPARTMENT_TENANT]},status:"ACTIVE"}).lean(),BranchOffice.find({tenantKey,status:"ACTIVE"}).lean(),User.find({tenantKey}).select("_id name email pan role systemManaged systemKey").lean()]);
+ return {roles,departments,branches,users};
+}
+function resolvePersonRow(raw,ctx){
+ const schema=userDownloadColumns.concat([{key:"pincodes",label:"Pincodes"}]),cols=resolveColumns(raw,schema),body={};
+ for(const field of schema){const value=field.key==="references"&&Array.isArray(raw.references)?raw.references:valueFor(raw,cols[field.key]);if(value!==undefined&&value!=="")body[field.key]=value;}
+ for(const [key,items] of [["roleId",ctx.roles],["departmentId",ctx.departments],["branchId",ctx.branches],["assignedToUserId",ctx.users]]){
+   if(!body[key])continue;
+   const value=String(body[key]).trim().toLowerCase(),matches=items.filter(item=>String(item._id)===value||String(item.name).trim().toLowerCase()===value||String(item.code||"").toLowerCase()===value);
+   if(matches.length!==1)throw new Error("Use an exact, unique "+key.replace(/Id$/," name"));body[key]=String(matches[0]._id);
+ }
+ for(const key of ["dateOfBirth","appointmentDate"]){const match=String(body[key]||"").match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);if(match)body[key]=`${match[3]}-${match[2].padStart(2,"0")}-${match[1].padStart(2,"0")}`;}
+ if(body.tallyAccountTypeCode){const match=DEFAULT_TALLY_ACCOUNT_TYPES.find(a=>[a.name,a.systemCode].some(v=>String(v).toLowerCase()===String(body.tallyAccountTypeCode).toLowerCase()));if(!match)throw new Error("Unknown Account Type");body.tallyAccountTypeCode=match.systemCode;}
+ if(body.tallyAccountTypeCode&&isStandaloneLedgerAccount(DEFAULT_TALLY_ACCOUNT_TYPES.find(a=>a.systemCode===body.tallyAccountTypeCode)))throw new Error("Use the ledger account template for standalone ledgers");
+ body.loginEnabled=body.loginEnabled===undefined?Boolean(body.email):["TRUE","YES","ENABLED","1"].includes(String(body.loginEnabled).toUpperCase());
+ if(body.pincodes)body.pincodes=String(body.pincodes).split(/[,;\s]+/).filter(Boolean);
+ if(body.references && !Array.isArray(body.references)){try{body.references=JSON.parse(body.references)}catch{throw new Error("References must contain valid JSON")}}
+ body.password=raw._passwordProvided===false?defaultPersonPassword(body.name,body.dateOfBirth):(body.password||defaultPersonPassword(body.name,body.dateOfBirth));
+ return body;
+}
+router.post("/users/ledger-template-preview",upload.single("file"),async(req,res)=>{
+ if(!canManageAccess(req))return fail(res,"Access administration permission required",403);
+ if(!req.file?.buffer)return fail(res,"Choose a file",400);
+ let source;try{source=readRows(req.file.buffer,{preserveText:true})}catch{return fail(res,"Unable to read file",400)}
+ if(!source.length||source.length>2000)return fail(res,"Upload between 1 and 2000 ledger rows",400);
+ const fields=[{key:"main",label:"Main Account"},{key:"sub",label:"Sub-account",aliases:["Sub Account"]},{key:"subsub",label:"Sub-subaccount",aliases:["Sub-sub Account"]},{key:"ledger",label:"Ledger/Party Name",aliases:["Ledger / Party Name"]},{key:"openingBalance",label:"Opening Balance"},{key:"openingBalanceType",label:"Opening Type"},{key:"openingFinancialYear",label:"Financial Year"}],cols=resolveColumns(source[0],fields),rows=[],errors=[];
+ for(let index=0;index<source.length;index++){const row=Object.fromEntries(fields.map(f=>[f.key,valueFor(source[index],cols[f.key])||""]));const head=DEFAULT_TALLY_ACCOUNT_TYPES.find(a=>a.name===row.main);if(!head){errors.push({row:index+2,error:"Main Account must exactly match a name in the system"});continue}rows.push({...row,main:head.systemCode,openingBalance:row.openingBalance||"0",openingBalanceType:row.openingBalanceType||"DR",openingFinancialYear:row.openingFinancialYear||(()=>{const now=new Date(),y=now.getMonth()>=3?now.getFullYear():now.getFullYear()-1;return `${y}-${String(y+1).slice(-2)}`})()});}
+ return ok(res,{rows,received:source.length,invalid:errors.length,errors},"Review the ledger rows before saving");
+});
+
+router.post("/users/bulk-preview",upload.single("file"),async(req,res)=>{
+ if(!canManageAccess(req))return fail(res,"Access administration permission required",403);
+ if(!req.file?.buffer)return fail(res,"Choose an Excel or CSV file",400);
+ let source;try{source=readRows(req.file.buffer,{preserveText:true,formattedDates:true})}catch{return fail(res,"Unable to read file",400)}
+ if(!source.length||source.length>2000)return fail(res,"Upload between 1 and 2000 rows",400);
+ const ctx=await personBulkContext(req.auth.tenantKey),rows=source.map((row,index)=>{try{const normalized=resolvePersonRow(row,ctx),passwordColumn=resolveColumns(row,[{key:"password",label:"Password"}]).password;for(const [key,items] of [["roleId",ctx.roles],["departmentId",ctx.departments],["branchId",ctx.branches],["assignedToUserId",ctx.users]])if(normalized[key])normalized[key]=items.find(item=>String(item._id)===normalized[key])?.name||normalized[key];return {...row,...normalized,_passwordProvided:Boolean(passwordColumn&&row[passwordColumn]),sourceRow:index+2}}catch(e){return {...row,sourceRow:index+2,error:e.message}}});
+ return ok(res,{rows,received:rows.length},"Review rows before saving");
+});
+async function commitPeople(req,res){
+ if(!canManageAccess(req))return fail(res,"Access administration permission required",403);
+ const rows=req.body.rows||[];if(!rows.length||rows.length>2000)return fail(res,"Submit between 1 and 2000 rows",400);
+ const ctx=await personBulkContext(req.auth.tenantKey),errors=[],rejectedRows=[];let inserted=0,updated=0;
+ for(let index=0;index<rows.length;index++){try{
+   const body=resolvePersonRow(rows[index],ctx);
+   const matches=ctx.users.filter(u=>(body.pan&&String(u.pan||"").toUpperCase()===String(body.pan).toUpperCase())||(body.email&&String(u.email||"").toLowerCase()===String(body.email).toLowerCase())||String(u.name).trim().toLowerCase()===String(body.name||"").trim().toLowerCase());
+   if(matches.length>1)throw new Error("Name, PAN or email matches more than one person");
+   const existing=matches[0];if(protectedPerson(existing))throw new Error("System-created users cannot be changed through bulk upload");
+   if(existing?.role==="LEDGER_ACCOUNT")throw new Error("Use the ledger template for ledger accounts");
+   if(existing){if(rows[index]._passwordProvided===false||(!rows[index].password&&!rows[index].Password))delete body.password;await invokeUserHandler(updateAccessUser,req,body,{id:String(existing._id)});updated++;}
+   else{const saved=await invokeUserHandler(createAccessUser,req,body);ctx.users.push(saved);inserted++;}
+ }catch(e){const failed={...rows[index],row:rows[index].sourceRow||index+2,error:e.message};errors.push({row:failed.row,error:e.message});rejectedRows.push(failed)}}
+ return ok(res,{received:rows.length,inserted,updated,invalid:errors.length,errors,rejectedRows},"User import completed");
+}
+router.post("/users/bulk-commit",commitPeople);
+router.post("/users/bulk-upload",upload.single("file"),async(req,res)=>{
+ if(!req.file?.buffer)return fail(res,"Choose a file",400);try{req.body={rows:readRows(req.file.buffer,{preserveText:true,formattedDates:true})};return await commitPeople(req,res)}catch(e){return fail(res,e.message,400)}
+});
+router.post("/users/bulk-edit",async(req,res)=>{
+ if(!canManageAccess(req))return fail(res,"Access administration permission required",403);
+ const rows=await User.find({tenantKey:req.auth.tenantKey,_id:{$in:req.body.selection?.ids||[]},role:req.body.kind==="ledgers"?"LEDGER_ACCOUNT":{$ne:"LEDGER_ACCOUNT"}}).lean();
+ const changes={};for(const key of ["designation","mobile","address","salary","pfPercentage","openingFinancialYear","openingBalance","openingBalanceType"])if(req.body.changes?.[key]!==undefined&&req.body.changes[key]!=="")changes[key]=req.body.changes[key];
+ if(!Object.keys(changes).length)return fail(res,"Enter a value to change",400);
+ let updated=0,protectedCount=0;const errors=[];
+ for(const row of rows){if(protectedPerson(row)){protectedCount++;continue}try{await invokeUserHandler(updateAccessUser,req,changes,{id:String(row._id)});updated++}catch(e){errors.push({row:row.name,error:e.message})}}
+ return ok(res,{updated,protected:protectedCount,invalid:errors.length,errors});
+});
+router.post("/users/bulk-delete",async(req,res)=>{
+ if(!canManageAccess(req))return fail(res,"Access administration permission required",403);
+ const rows=await User.find({tenantKey:req.auth.tenantKey,_id:{$in:req.body.selection?.ids||[]},role:req.body.kind==="ledgers"?"LEDGER_ACCOUNT":{$ne:"LEDGER_ACCOUNT"}}).sort({ledgerNodeLevel:-1}).lean();
+ let deleted=0,protectedCount=0;const errors=[];
+ for(const row of rows){if(protectedPerson(row)){protectedCount++;continue}try{await invokeUserHandler(deactivateAccessUser,req,{}, {id:String(row._id)});deleted++}catch(e){errors.push({row:row.name,error:e.message})}}
+ return ok(res,{deleted,protected:protectedCount,invalid:errors.length,errors});
 });
 
 router.get("/users/options", async (req,res) => {
@@ -1373,23 +1462,16 @@ const replaceSalesRolePincodes=async({tenantKey,user,roleDoc,pincodes,actorId})=
   }
 
   const departmentId=roleDoc.departmentId;
-  const wanted=new Set(pins);
-  const current=await PincodeAssignment.find({tenantKey,departmentId,userIds:user._id});
-  for(const row of current){
-    if(wanted.has(String(row.pincode)))continue;
-    const next=(row.userIds||[]).map(String).filter(id=>id!==String(user._id));
-    row.userIds=next;row.status=next.length?"ACTIVE":"INACTIVE";row.updatedBy=actorId;await row.save();
-  }
-  for(const pincode of pins){
-    const row=await PincodeAssignment.findOne({tenantKey,departmentId,pincode});
-    const ids=new Set((row?.userIds||[]).map(String));ids.add(String(user._id));
-    await PincodeAssignment.findOneAndUpdate(
-      {tenantKey,departmentId,pincode},
-      {$set:{userIds:[...ids],status:"ACTIVE",updatedBy:actorId},$setOnInsert:{createdBy:actorId}},
-      {upsert:true,new:true,setDefaultsOnInsert:true}
-    );
-  }
-  await reconcilePincodeAssignmentsForDepartment(tenantKey,departmentId,CustomerLink);
+  const current=await PincodeAssignment.find({tenantKey,departmentId,userIds:user._id}).select("pincode").lean();
+  const removed=current.map(r=>String(r.pincode)).filter(pin=>!pins.includes(pin));
+  const operations=pins.map(pincode=>({updateOne:{filter:{tenantKey,departmentId,pincode},update:{$addToSet:{userIds:user._id},$set:{status:"ACTIVE",updatedBy:actorId},$setOnInsert:{createdBy:actorId}},upsert:true}}));
+  if(removed.length)operations.push({updateMany:{filter:{tenantKey,departmentId,pincode:{$in:removed}},update:{$pull:{userIds:user._id},$set:{updatedBy:actorId}}}});
+  if(operations.length)await PincodeAssignment.bulkWrite(operations,{ordered:false});
+  const affected=[...new Set([...pins,...removed])];
+  await PincodeAssignment.updateMany({tenantKey,departmentId,pincode:{$in:affected},userIds:{$size:0}},{$set:{status:"INACTIVE"}});
+  const assignments=await PincodeAssignment.find({tenantKey,departmentId,pincode:{$in:affected}}).select("pincode userIds status").lean();
+  const customerOps=assignments.map(row=>{const ids=row.status==="ACTIVE"?(row.userIds||[]).map(String):[];return {updateMany:{filter:{tenantKey,"addresses.pincode":row.pincode,systemManaged:{$ne:true},...(ids.length>1?{salespersonId:{$nin:ids}}:{})},update:{$set:{salespersonId:ids.length===1?ids[0]:""}}}}});
+  if(customerOps.length)await CustomerLink.bulkWrite(customerOps,{ordered:false});
   return {roleCode:code,pincodes:pins};
 };
 
@@ -1444,7 +1526,7 @@ router.get("/users/ledger-accounts/report.xlsx", async (req,res) => {
         cursor=byId.get(String(cursor.parentLedgerAccountId||""));
       }
       const groups=chain.filter(x=>ledgerNodeKind(x)==="GROUP");
-      return [account.tallyAccountTypeName||account.tallyAccountTypeCode||"",groups[0]?.name||"",
+      return [accountTypeLabel(account.tallyAccountTypeName||account.tallyAccountTypeCode,DEFAULT_TALLY_ACCOUNT_TYPES),groups[0]?.name||"",
         groups.slice(1).map(x=>x.name).join(" > "),ledgerNodeKind(account)==="LEDGER"?account.name:""];
     };
     const headers=["Main Account","Sub Account","Sub-sub Account","Ledger / Party Name","Record Type","Ledger User ID","Accounting Type Code","Opening FY","Opening Amount","DR / CR","Status"];
@@ -1501,7 +1583,7 @@ router.post("/users/ledger-accounts/bulk", async (req,res) => {
   if(!canManageAccess(req)) return fail(res,"Access administration permission required",403);
   const tenantKey=req.auth.role==="MASTER" && req.body.tenantKey?await resolveTenantKeyAlias(req.body.tenantKey):req.auth.tenantKey;
   const input=req.body?.rows;
-  if(!Array.isArray(input)||!input.length||input.length>200)return fail(res,"Add between 1 and 200 account rows",400);
+  if(!Array.isArray(input)||!input.length||input.length>2000)return fail(res,"Add between 1 and 2000 account rows",400);
   const profile=await CompanyProfile.findOne({tenantKey}).select("_id financialYear").lean();
   const tenantId=req.auth.tenantId||String(profile?._id||"");
   const fyDefault=String(profile?.financialYear||"").trim();
@@ -1595,7 +1677,8 @@ router.post("/users/ledger-accounts/bulk", async (req,res) => {
     let inserted;
     try {
       inserted=await User.insertMany(docs,{ordered:true});
-      for(const item of inserted)if(ledgerNodeKind(item)==="LEDGER")await syncPrimaryUserAccounting(item);
+      const ledgers=inserted.filter(item=>ledgerNodeKind(item)==="LEDGER");
+      for(let index=0;index<ledgers.length;index+=8){const batch=await Promise.allSettled(ledgers.slice(index,index+8).map(syncPrimaryUserAccounting));const failed=batch.find(result=>result.status==="rejected");if(failed)throw failed.reason;}
     } catch(error) {
       const newIds=docs.map(x=>String(x._id));
       try {
@@ -1651,7 +1734,7 @@ router.put("/users/ledger-accounts/:id/group", async(req,res)=>{
   return ok(res,{item:{id:String(account._id),name:account.name,parentLedgerAccountId:String(account.parentLedgerAccountId||"")}},"Group updated");
 });
 
-router.post("/users", async (req,res) => {
+async function createAccessUser(req,res) {
   if(!canManageAccess(req)) return fail(res,"Access administration permission required",403);
   const tenantKey=req.auth.role==="MASTER" && req.body.tenantKey ? await resolveTenantKeyAlias(req.body.tenantKey) : req.auth.tenantKey;
   const name=String(req.body.name||"").trim();
@@ -1694,7 +1777,7 @@ router.post("/users", async (req,res) => {
 
   const loginEnabled=ledgerOnly?false:req.body.loginEnabled===true;
   let email=String(req.body.email||"").trim().toLowerCase();
-  let password=String(req.body.password||"");
+  let password=String(req.body.password||defaultPersonPassword(name,req.body.dateOfBirth));
   if(loginEnabled){
     if(!email || password.length<8) return fail(res,"For System Login, email and password of at least 8 characters are required",400);
     if(await User.exists({email})) return fail(res,"A user with this email already exists",409);
@@ -1769,15 +1852,21 @@ router.post("/users", async (req,res) => {
     catch (e) { return fail(res, e.message, e.statusCode || 400); }
   }
   const user=await User.create(base);
-  if(!ledgerOnly){
-    try{await replaceSalesRolePincodes({tenantKey,user,roleDoc,pincodes:req.body.pincodes,actorId:req.auth.sub});}
-    catch(e){await User.deleteOne({_id:user._id});return fail(res,e.message,e.statusCode||409);}
+  try{
+    await syncPrimaryUserAccounting(user);
+    if(!ledgerOnly)await replaceSalesRolePincodes({tenantKey,user,roleDoc,pincodes:req.body.pincodes,actorId:req.auth.sub});
+  }catch(error){
+    await PincodeAssignment.updateMany({tenantKey,userIds:user._id},{$pull:{userIds:user._id}});
+    await CustomerLink.updateMany({tenantKey,salespersonId:String(user._id)},{$set:{salespersonId:""}});
+    await CompanyLedger.deleteMany({tenantKey,ownerType:"USER",ownerId:String(user._id)});
+    await User.deleteOne({_id:user._id,tenantKey});
+    return fail(res,error.message,error.statusCode||400);
   }
-  await syncPrimaryUserAccounting(user);
   return ok(res,publicUser(user),ledgerOnly?"Ledger account created":"Person / User created",201);
-});
+}
+router.post("/users",createAccessUser);
 
-router.put("/users/:id", async (req,res) => {
+async function updateAccessUser(req,res) {
   if(!canManageAccess(req)) return fail(res,"Access administration permission required",403);
   const user=await User.findById(req.params.id); if(!user) return fail(res,"User not found",404);
   if(user.role==="LEDGER_ACCOUNT"&&ledgerNodeKind(user)==="GROUP") return fail(res,"Edit account group headings from the hierarchy editor",409);
@@ -1932,9 +2021,10 @@ router.put("/users/:id", async (req,res) => {
   if(user.departmentId && String(user.departmentId)!==oldDepartmentId) await reconcilePincodeAssignmentsForDepartment(user.tenantKey,user.departmentId,CustomerLink);
   if(!ledgerOnlyMode&&req.body.pincodes!==undefined){const effectiveRole=await Role.findOne({_id:user.roleId,tenantKey:user.tenantKey,status:"ACTIVE"});if(effectiveRole){try{await replaceSalesRolePincodes({tenantKey:user.tenantKey,user,roleDoc:effectiveRole,pincodes:req.body.pincodes,actorId:req.auth.sub});}catch(e){return fail(res,e.message,e.statusCode||409);}}}
   return ok(res,publicUser(user),"Person / User updated");
-});
+}
+router.put("/users/:id",updateAccessUser);
 
-router.delete("/users/:id", async (req,res) => {
+async function deactivateAccessUser(req,res) {
   if(!canManageAccess(req)) return fail(res,"Access administration permission required",403);
   const filter={_id:req.params.id};
   if(req.auth.role!=="MASTER")filter.tenantKey=req.auth.tenantKey;
@@ -1942,34 +2032,16 @@ router.delete("/users/:id", async (req,res) => {
   if(isSystemCashRecord(user))return fail(res,"CASH is a protected system account and cannot be deleted",409);
   if(String(user._id)===String(req.auth.sub))return fail(res,"You cannot delete the user account you are currently signed in with",409);
   if(String(user.role||"").toUpperCase()==="SUPERADMIN")return fail(res,"SUPERADMIN accounts must be managed from Superadmin administration, not User Master",409);
-  if(await User.exists({tenantKey:user.tenantKey,parentLedgerAccountId:user._id}))
-    return fail(res,"This ledger has subaccounts. Reassign or delete its subaccounts first.",409);
-  const userId=String(user._id),userPartyRef=`USER:${userId}`;
-  const references=await userReferenceDetails(user.tenantKey,userId);
-  const removableSetupRefs=new Set(["user hierarchy","pincode assignments","customer assignments"]);
-  const blockers=references.filter(x=>!removableSetupRefs.has(String(x)));
-  const userLedgers=await CompanyLedger.find({tenantKey:user.tenantKey,ownerType:"USER",ownerId:userId}).select("ledgerId").lean();
-  const ledgerIds=userLedgers.map(x=>String(x.ledgerId||"")).filter(Boolean);
-  for(const financialYear of await tenantFinancialYears(user.tenantKey)){
-    const {Receipt,Payment,LedgerEntry}=financialModels(user.tenantKey,financialYear);
-    const [receiptUsed,paymentUsed,ledgerUsed]=await Promise.all([
-      Receipt.exists({tenantKey:user.tenantKey,$or:[{customerGlobalId:userPartyRef},{createdBy:userId}]}),
-      Payment.exists({tenantKey:user.tenantKey,$or:[{partyGlobalId:userPartyRef},{createdBy:userId}]}),
-      LedgerEntry.exists({tenantKey:user.tenantKey,$or:[{partyGlobalId:userPartyRef},...(ledgerIds.length?[{ledgerId:{$in:ledgerIds}}]:[])]})
-    ]);
-    if(receiptUsed||paymentUsed||ledgerUsed)blockers.push(`accounting transactions (${financialYear})`);
-  }
-  const uniqueBlockers=[...new Set(blockers)];
-  if(uniqueBlockers.length)return fail(res,`${user.name||"User"} cannot be deleted because it is already used in ${uniqueBlockers.slice(0,8).join(", ")}. Historical transactions must keep their user/account reference.`,409,{references:uniqueBlockers});
-  const departmentId=user.departmentId?String(user.departmentId):"";
-  await User.updateMany({tenantKey:user.tenantKey,assignedToUserId:user._id},{$unset:{assignedToUserId:1}});
+  if(user.systemManaged===true)return fail(res,"System-created accounts cannot be deleted",409);
+  if(user.role==="LEDGER_ACCOUNT"&&await User.exists({tenantKey:user.tenantKey,parentLedgerAccountId:user._id,status:"ACTIVE"}))return fail(res,"Deactivate child accounts before their parent group",409);
+  user.status="INACTIVE";user.loginEnabled=false;await user.save();
+  const userId=String(user._id);
   await CustomerLink.updateMany({tenantKey:user.tenantKey,salespersonId:userId},{$set:{salespersonId:""}});
   await PincodeAssignment.updateMany({tenantKey:user.tenantKey,userIds:user._id},{$pull:{userIds:user._id}});
-  await CompanyLedger.deleteMany({tenantKey:user.tenantKey,ownerType:"USER",ownerId:userId});
-  await User.deleteOne({_id:user._id});
-  if(departmentId)await reconcilePincodeAssignmentsForDepartment(user.tenantKey,departmentId,CustomerLink);
-  return ok(res,{id:String(user._id),deleted:true},"User permanently deleted");
-});
+  if(user.departmentId)await reconcilePincodeAssignmentsForDepartment(user.tenantKey,String(user.departmentId),CustomerLink);
+  return ok(res,{id:userId,deleted:true,deactivated:true},"User deactivated");
+}
+router.delete("/users/:id",deactivateAccessUser);
 
 router.post("/users/:id/reset-password", async (req,res) => {
   if(!canManageAccess(req)) return fail(res,"Access administration permission required",403);
@@ -2282,7 +2354,13 @@ router.put("/hierarchy/roles/:id", async (req,res) => {
   if(!role.departmentId)return fail(res,"Add this Role to a Department first",409);
   const department=await activeMasterDepartmentById(role.departmentId);
   if(!department)return fail(res,"Role Department is not active",409);
-  role.hierarchyOrder=Math.max(0,Number(req.body.hierarchyOrder||0));
+  const requestedRank=Math.max(0,Number(req.body.hierarchyOrder||0));
+  if(String(role.code).toUpperCase()==="CUSTOMER"&&requestedRank>0)return fail(res,"Customers are not Department Roles.",409);
+  const departmentRoles=await Role.find({tenantKey,departmentId:department._id,status:"ACTIVE",hierarchyOrder:{$gt:0}}).lean();
+  const salesRole=departmentRoles.find(row=>row.code==="SALES_PERSON");
+  if(salesRole&&String(role._id)!==String(salesRole._id)&&requestedRank>=Number(salesRole.hierarchyOrder))return fail(res,"Use Department Role Assignment to keep SALES_PERSON at the final rank.",409);
+  if(role.code==="SALES_PERSON"&&requestedRank>0&&departmentRoles.some(row=>row.code!=="CUSTOMER"&&String(row._id)!==String(role._id)&&Number(row.hierarchyOrder)>=requestedRank))return fail(res,"SALES_PERSON must be the final rank.",409);
+  role.hierarchyOrder=requestedRank;
   await role.save();
   await normalizeDepartmentRoleOrders(tenantKey,department._id);
   await reconcilePincodeAssignmentsForDepartment(tenantKey,department._id,CustomerLink);
@@ -2298,6 +2376,11 @@ router.post("/hierarchy/roles/reorder", async (req,res) => {
   const roles=await Role.find({_id:{$in:roleIds},tenantKey,departmentId,status:"ACTIVE"});
   if(roles.length!==roleIds.length)return fail(res,"Every ranked Role must belong to this Department",409);
   const byId=new Map(roles.map(r=>[String(r._id),r]));
+  const ordered=roleIds.map(id=>byId.get(id));
+  if(ordered.some(role=>role.code==="CUSTOMER"))return fail(res,"Customers are not Department Roles.",409);
+  const current=await Role.find({tenantKey,departmentId,status:"ACTIVE",hierarchyOrder:{$gt:0}}).lean();
+  if(current.some(role=>role.code!=="CUSTOMER"&&!byId.has(String(role._id))))return fail(res,"Include all ranked roles or use Department Role Assignment to remove them.",409);
+  if(ordered.some(role=>role.code==="SALES_PERSON")&&ordered.at(-1).code!=="SALES_PERSON")return fail(res,"SALES_PERSON must be the final rank.",409);
   for(let i=0;i<roleIds.length;i++){const role=byId.get(roleIds[i]);role.hierarchyOrder=i+1;await role.save();}
   await reconcilePincodeAssignmentsForDepartment(tenantKey,department._id,CustomerLink);
   return ok(res,{departmentId,roleIds},"Role hierarchy reordered");
@@ -2392,23 +2475,9 @@ router.put("/department-role-assignment/:departmentId", async (req,res) => {
   const byId=new Map(roles.map(r=>[String(r._id),r]));
   const ordered=roleIds.map(id=>byId.get(id));
   const codeIndex=(code)=>ordered.findIndex(r=>String(r.code||"").toUpperCase()===code);
-  const sp=codeIndex("SALES_PERSON"),customer=codeIndex("CUSTOMER"),manager=codeIndex("SALES_MANAGER");
-
-  if(customer>=0&&sp<0)return fail(res,"CUSTOMER can only be used directly below SALES_PERSON.",409);
-  if(sp>=0){
-    const customerRole=await Role.findOne({tenantKey,status:"ACTIVE",code:"CUSTOMER"}).lean();
-    if(customerRole&&customer<0){
-      if(customerRole.departmentId&&String(customerRole.departmentId)!==String(department._id))return fail(res,"CUSTOMER already belongs to another Department. Remove it there first; CUSTOMER must be in the same Department immediately below SALES_PERSON.",409);
-      return fail(res,"CUSTOMER must be included whenever SALES_PERSON is ranked.",409);
-    }
-    const managerRole=await Role.findOne({tenantKey,status:"ACTIVE",code:"SALES_MANAGER"}).lean();
-    if(managerRole&&manager<0){
-      if(managerRole.departmentId&&String(managerRole.departmentId)!==String(department._id))return fail(res,"SALES_MANAGER already belongs to another Department. Remove it there first; SALES_MANAGER must be in the same Department above SALES_PERSON.",409);
-      return fail(res,"SALES_MANAGER must be included in the same Department whenever SALES_PERSON is ranked.",409);
-    }
-  }
-  if(customer>=0&&customer!==sp+1)return fail(res,"CUSTOMER must be immediately below SALES_PERSON and cannot be placed anywhere else.",409);
-  if(manager>=0&&sp>=0&&manager>=sp)return fail(res,"SALES_MANAGER must be above SALES_PERSON.",409);
+  const sp=codeIndex("SALES_PERSON"),customer=codeIndex("CUSTOMER");
+  if(customer>=0)return fail(res,"Customers are managed in Customer Master, not as Department Roles.",409);
+  if(sp>=0&&sp!==ordered.length-1)return fail(res,"SALES_PERSON must be the last rank in its Department.",409);
 
   // Roles currently assigned to this Department but omitted from the new list
   // are returned to the unassigned Role pool, provided no active user uses them.
@@ -2497,18 +2566,19 @@ router.get("/sales-pincode-users", async (req,res) => {
   if(!geoRoles.length)return ok(res,[]);
   const geoRoleIds=new Set(geoRoles.map(r=>String(r._id)));
   const departmentIds=Array.from(new Set(geoRoles.map(r=>String(r.departmentId||"")).filter(Boolean)));
-  const allUsers=await User.find({tenantKey,departmentId:{$in:departmentIds},status:{$ne:"DELETED"}})
+  // Older users can have a role without a department or roleId on the user record.
+  const allUsers=await User.find({tenantKey,status:{$ne:"DELETED"},$or:[{departmentId:{$in:departmentIds}},{roleId:{$in:geoRoles.map(r=>r._id)}},{role:{$in:["SALES_HEAD","SALES_PERSON"]}}]})
     .select("name email mobile status role roleId departmentId assignedToUserId coveragePincodes designation")
     .populate("departmentId","name code").sort({name:1}).lean();
   const userMap=new Map(allUsers.map(u=>[String(u._id),u]));
-  const displayed=allUsers.filter(u=>geoRoleIds.has(String(u.roleId)));
+  const displayed=allUsers.filter(u=>geoRoleIds.has(String(u.roleId))||(!roleMap.has(String(u.roleId))&&geoRoles.some(r=>r.code===u.role)));
   const personIds=displayed.filter(u=>String(roleMap.get(String(u.roleId))?.code||u.role).toUpperCase()==="SALES_PERSON").map(u=>u._id);
   const assignments=personIds.length?await PincodeAssignment.find({tenantKey,status:"ACTIVE",userIds:{$in:personIds}}).select("pincode userIds").lean():[];
   const pinsByUser=new Map();
   for(const row of assignments)for(const id of row.userIds||[]){const key=String(id);if(!pinsByUser.has(key))pinsByUser.set(key,[]);pinsByUser.get(key).push(String(row.pincode));}
   const findHead=(u)=>{let id=String(u.assignedToUserId||"");const seen=new Set();for(let depth=0;id&&depth<25;depth+=1){if(seen.has(id))break;seen.add(id);const parent=userMap.get(id);if(!parent)break;const code=String(roleMap.get(String(parent.roleId))?.code||parent.role||"").toUpperCase();if(code==="SALES_HEAD")return parent;id=String(parent.assignedToUserId||"");}return null;};
   const rows=displayed.map(u=>{
-    const role=roleMap.get(String(u.roleId)),code=String(role?.code||u.role||"").toUpperCase();
+    const role=roleMap.get(String(u.roleId))||geoRoles.find(r=>r.code===u.role),code=String(role?.code||u.role||"").toUpperCase();
     const pins=code==="SALES_HEAD"?(u.coveragePincodes||[]):(pinsByUser.get(String(u._id))||[]);
     const head=code==="SALES_PERSON"?findHead(u):null;
     const parent=userMap.get(String(u.assignedToUserId||""));
@@ -2557,6 +2627,49 @@ router.put("/users/:id/pincodes", async (req,res) => {
     return ok(res,{...result,leadReassignment},`${code==="SALES_HEAD"?"Sales Head coverage":"Sales Person pincode allotment"} updated`);
   }
   catch(e){return fail(res,e.message,e.statusCode||409);}
+});
+
+
+// One request assigns a selected batch and optionally allots its missing pincodes.
+router.post("/sales-bulk-assign",async(req,res)=>{
+  if(!canManageAccess(req))return fail(res,"Access administration permission required",403);
+  const tenantKey=await tenantFilter(req),resource=req.body.resource==="leads"?"leads":"customers";
+  const ids=[...new Set((req.body.ids||[]).map(String))];
+  if(!ids.length||ids.length>2000)return fail(res,"Select between 1 and 2000 records",400);
+  const user=await User.findOne({_id:req.body.salespersonId,tenantKey,status:"ACTIVE"});
+  if(!user)return fail(res,"Select an active Sales Person",400);
+  const salesRole=await Role.findOne({tenantKey,status:"ACTIVE",...(user.roleId?{_id:user.roleId}:{code:user.role})});
+  if(salesRole?.code!=="SALES_PERSON")return fail(res,"Select an active Sales Person",400);
+  const Model=resource==="leads"?Lead:CustomerLink;
+  const records=await Model.find({tenantKey,[resource==="leads"?"_id":"globalCustomerId"]:{$in:ids},...(resource==="leads"?{stage:{$nin:["CUSTOMER","DELETED","CANCELLED","REJECTED"]}}:{status:{$nin:["DEACTIVATED","DELETED"]},systemManaged:{$ne:true}})}).lean();
+  const pinOf=r=>String(resource==="leads"?r.pincode:((r.addresses||[]).find(a=>a.type==="BILLING")||r.addresses?.[0]||{}).pincode||"");
+  const pins=[...new Set(records.map(pinOf).filter(p=>/^\d{6}$/.test(p)))];
+  if(!pins.length)return fail(res,"Selected records have no valid pincodes",400);
+  if(req.body.assignPincodes===true){
+    const roleDoc=await Role.findOne({_id:user.roleId,tenantKey,status:"ACTIVE"});
+    if(!roleDoc)return fail(res,"Sales Person role is not active",409);
+    const current=await PincodeAssignment.find({tenantKey,departmentId:roleDoc.departmentId,status:"ACTIVE",userIds:user._id}).select("pincode").lean();
+    try{await replaceSalesRolePincodes({tenantKey,user,roleDoc,pincodes:[...new Set([...current.map(r=>String(r.pincode)),...pins])],actorId:req.auth.sub});}
+    catch(e){return fail(res,e.message,e.statusCode||409);}
+  }
+  const plan=await buildLeadAssignmentPlan(tenantKey,pins),errors=[],ops=[];
+  for(const record of records){
+    const pin=pinOf(record),allowed=plan.get(pin)?.users||[];
+    if(!allowed.some(u=>String(u._id)===String(user._id))){errors.push({name:record.companyName||record.localName,pincode:pin,error:"Pincode is not assigned to this salesperson"});continue;}
+    const now=new Date();
+    ops.push({updateOne:{filter:{_id:record._id,tenantKey},update:resource==="leads"?{$set:{assignedUserId:String(user._id),assignedAt:now,assignmentMode:"MANUAL",...(record.stage==="NEW"?{stage:"ASSIGNED"}:{})},$push:{assignmentHistory:{fromUserId:record.assignedUserId||"",toUserId:String(user._id),at:now,by:req.auth.sub,reason:"BULK_ASSIGNMENT"}}}:{$set:{salespersonId:String(user._id)}}}});
+  }
+  const result=ops.length?await Model.bulkWrite(ops,{ordered:false}):{modifiedCount:0};
+  return ok(res,{updated:result.modifiedCount,protected:ids.length-records.length,invalid:errors.length,errors},"Assignment completed");
+});
+
+router.post("/sales-auto-assign",async(req,res)=>{
+  if(!canManageAccess(req))return fail(res,"Access administration permission required",403);
+  if(!Array.isArray(req.body.ids)||!req.body.ids.length||req.body.ids.length>2000||req.body.ids.some(id=>typeof id!=="string"||!id.trim()))
+    return fail(res,"Select between 1 and 2000 customer IDs",400);
+  const tenantKey=await tenantFilter(req);
+  const result=await autoAssignCustomersByPincode({tenantKey,ids:[...new Set(req.body.ids)],actorId:req.auth.sub});
+  return ok(res,result,"Customer auto-assignment completed");
 });
 
 router.get("/pincode-assignments", async (req,res) => {

@@ -21,7 +21,7 @@ export function customerDeliveryAddress(customer = {}) {
 
 export async function resolveFirmDeliveryLocation(tenantKey) {
   const company = await CompanyProfile.findOne({ tenantKey })
-    .select("companyName tradeName city state pincode gstin")
+    .select("companyName tradeName city state pincode gstin commonPricingDiscounts")
     .lean();
   if (!company) throw Object.assign(new Error("Company profile not found"), { statusCode: 409 });
   let city = clean(company.city);

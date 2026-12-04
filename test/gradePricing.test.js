@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import {PRICING_CALCULATION_METHOD} from '../src/services/protectedPriceSetup.js';
 import {
   gradeBasicFromMrp,
   mrpBasicExcludingGst,
@@ -18,4 +19,10 @@ test("highest grade reverses MRP loading back to target sale rate", () => {
     { saleRateOverride: 12.28, profitOverride: 5 },
   );
   assert.equal(gradeBasicFromMrp(priced.mrp, 12, 15), 12.28);
+});
+
+test('the current pricing method reverses the added grade percentage after GST',()=>{
+  assert.equal(gradeBasicFromMrp(135.70,18,15,PRICING_CALCULATION_METHOD),100);
+  assert.equal(gradeBasicFromMrp(135.70,18,0,PRICING_CALCULATION_METHOD),115);
+  assert.equal(gradeBasicFromMrp(135.70,18,5,PRICING_CALCULATION_METHOD),109.52);
 });

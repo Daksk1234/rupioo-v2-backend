@@ -1,3 +1,4 @@
+import { ensureCategory } from "../services/categoryMasterService.js";
 import {datedProductRates} from "../services/hsnRateHistory.js";
 import {applySavedCommonPrices} from "../services/commonPricingDiscounts.js";
 import express from "express";
@@ -139,6 +140,7 @@ const receiveProductMedia = (req, res, next) =>
   });
 
 const upper = (value) => cleanText(value).toUpperCase();
+const normalizeHsn = value => upper(value).replace(/^'+/, "").replace(/\.0+$/, "").replace(/[^0-9A-Z]/g, "").replace(/^0+(?=\d)/, "");
 const userIdFromAuth = (auth = {}) =>
   String(auth?.sub || auth?.userId || auth?.id || auth?.email || "").trim();
 const hasValue = (value) =>
@@ -148,7 +150,7 @@ const productUploadFields = [
   { key: "sku", label: "SKU", aliases: ["product code", "item code"] },
   { key: "name", label: "Product Name", aliases: ["product", "item", "name"] },
   { key: "category", label: "Category" },
-  { key: "subCategory", label: "Sub Category", aliases: ["subcategory", "sub-category"] },
+  { key: "subCategory", label: "Sub Category", aliases: ["subcategory", "sub-category", "sub cat"] },
   { key: "warehouseId", label: "Warehouse", aliases: ["warehouse id", "warehouse name", "warehouse"] },
   { key: "hsnCode", label: "HSN / SAC", aliases: ["hsn", "hsn code", "sac", "hsn/sac"] },
   { key: "gstRate", label: "GST %", aliases: ["gst rate", "gst"], type: "number" },
@@ -172,7 +174,7 @@ const plainOriginalRow = (raw = {}) => Object.fromEntries(
 );
 
 const warehouseLabel = (warehouse = {}) =>
-  cleanText(warehouse.title || warehouse.reference || warehouse.name || warehouse.value || "Warehouse");
+  cleanText(warehouse.title || warehouse.name || warehouse.value || "Warehouse");
 
 const loadActiveWarehouses = async (tenantKey) =>
   GenericRecord.find({ tenantKey, app: "dms", resource: "warehouses", status: "ACTIVE" }).lean();
@@ -182,7 +184,7 @@ const resolveWarehouseId = (value, warehouses = []) => {
   if (!raw) return "";
   const needle = raw.toLowerCase();
   const found = warehouses.find((warehouse) =>
-    [warehouse._id, warehouse.title, warehouse.reference, warehouse.name, warehouse.value]
+    [warehouse._id, warehouse.title, warehouse.name, warehouse.value]
       .filter(Boolean)
       .some((candidate) => String(candidate).trim().toLowerCase() === needle),
   );
@@ -221,8 +223,7 @@ router.get("/export-data.xlsx", async (req, res) => {
     return fail(res, "Download permission required for Products", 403);
   }
   try {
-    // Read the stored documents directly: no schema projection, population,
-    // defaults, computed pricing, or list-page pagination may drop/change keys.
+    // Read every matching product without list-page pagination. Export only the configured business columns.
     const documents = await Product.collection.find(productListFilter(req.auth.tenantKey, req.query))
       .sort({createdAt: -1, _id: -1}).toArray();
     if (!isAdminAuth(req.auth)) {
@@ -232,7 +233,8 @@ router.get("/export-data.xlsx", async (req, res) => {
         delete product.pricingScheme;
       }
     }
-    const book = createProductExportWorkbook(documents);
+    const warehouses=await GenericRecord.find({tenantKey:req.auth.tenantKey,app:"dms",resource:"warehouses"}).select("title").lean();
+    const book = createProductExportWorkbook(documents,new Map(warehouses.map(w=>[String(w._id),w.title])));
     const buffer = XLSX.write(book, {type: "buffer", bookType: "xlsx", compression: true});
     res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
     res.setHeader("Content-Disposition", `attachment; filename="products-data-${new Date().toISOString().slice(0, 10)}.xlsx"`);
@@ -351,13 +353,12 @@ router.post("/", async (req, res) => {
       return fail(res, "SKU already exists", 409);
     }
 
-    body.hsnCode = upper(body.hsnCode);
+    body.hsnCode = normalizeHsn(body.hsnCode);
     if (body.hsnCode) {
       const hsn = await findHsnByCode(body.hsnCode);
-      if (!hsn) return fail(res, `HSN/SAC ${body.hsnCode} not found in MASTER`, 400);
-      body.hsnCode = hsn.code || body.hsnCode;
-      body.hsnDescription = String(hsn.description || "");
-      if (!gstWasProvided) body.gstRate = Number(hsn.gstRate || 0);
+      body.hsnCode = normalizeHsn(hsn?.code || body.hsnCode);
+      body.hsnDescription = String(hsn?.description || "");
+      if (!gstWasProvided) body.gstRate = Number(hsn?.gstRate || 0);
     } else {
       body.hsnDescription = "";
       if (!gstWasProvided) body.gstRate = 0;
@@ -427,7 +428,7 @@ router.post("/bulk-preview", upload.single("file"), async (req, res) => {
   const warehouses = await loadActiveWarehouses(req.auth.tenantKey);
 
   const hsnCodes = [
-    ...new Set(rows.map((raw) => upper(valueFor(raw, columns.hsnCode))).filter(Boolean)),
+    ...new Set(rows.map((raw) => normalizeHsn(valueFor(raw, columns.hsnCode))).filter(Boolean)),
   ];
   const hsnResults = await Promise.all(
     hsnCodes.map(async (code) => [code, await findHsnByCode(code)]),
@@ -441,6 +442,7 @@ router.post("/bulk-preview", upload.single("file"), async (req, res) => {
     };
 
     for (const field of fields) {
+      if (!hasValue(raw[columns[field.key]])) continue;
       const value = valueFor(raw, columns[field.key], field.type);
       if (value !== undefined && value !== "") row[field.key] = value;
     }
@@ -450,7 +452,7 @@ router.post("/bulk-preview", upload.single("file"), async (req, res) => {
     row.category = cleanText(row.category);
     row.subCategory = cleanText(row.subCategory);
     row.warehouseId = resolveWarehouseId(row.warehouseId, warehouses);
-    row.hsnCode = upper(row.hsnCode);
+    row.hsnCode = normalizeHsn(row.hsnCode);
     row.basicUnit = upper(row.basicUnit || "PCS");
     row.packingUnit = upper(row.packingUnit);
     row.status = upper(row.status || "ACTIVE");
@@ -480,10 +482,10 @@ router.post("/bulk-preview", upload.single("file"), async (req, res) => {
     if (row.hsnCode) {
       const hsn = hsnMap.get(row.hsnCode);
       if (hsn) {
-        row.hsnCode = hsn.code || row.hsnCode;
-        row.hsnDescription = String(hsn.description || "");
-        if (!hasValue(valueFor(raw, columns.gstRate)) && row.gstRate === 0) {
-          row.gstRate = Number(hsn.gstRate || 0);
+        row.hsnCode = normalizeHsn(hsn.code || row.hsnCode);
+        row.hsnDescription = String(hsn?.description || "");
+        if (!hasValue(raw[columns.gstRate])) {
+          row.gstRate = Number(hsn?.gstRate || 0);
         }
       }
     }
@@ -492,7 +494,7 @@ router.post("/bulk-preview", upload.single("file"), async (req, res) => {
     if(!cleanText(row.category)||!cleanText(row.subCategory))issues.push("Category and Sub Category are required");
     if (!row.name) issues.push("Product Name is blank");
     if (!row.warehouseId) issues.push("Warehouse is blank");
-    if (row.hsnCode && !row.hsnDescription) issues.push("HSN/SAC was not found in MASTER");
+
     row._issues = issues;
     row._needsAttention = issues.length > 0;
     return row;
@@ -509,7 +511,7 @@ router.post("/bulk-preview", upload.single("file"), async (req, res) => {
   }, "Product file ready for review");
 });
 
-router.post("/bulk-commit", async (req, res) => {
+async function commitProductRows(req,res) {
   const submittedRows = Array.isArray(req.body?.rows) ? req.body.rows : [];
   if (!submittedRows.length) return fail(res, "No reviewed products were supplied", 400);
   if (submittedRows.length > 10000) return fail(res, "Maximum 10,000 products per import", 400);
@@ -518,32 +520,11 @@ router.post("/bulk-commit", async (req, res) => {
   const warehouses = await loadActiveWarehouses(req.auth.tenantKey);
   const warehouseIds = new Set(warehouses.map((warehouse) => String(warehouse._id)));
 
-  const neededUnits = [
-    ...new Set(
-      submittedRows
-        .flatMap((row) => [upper(row.basicUnit || "PCS"), upper(row.packingUnit)])
-        .filter(Boolean),
-    ),
-  ];
-  const [masterUnits, companyUnits] = await Promise.all([
-    Unit.find({ $or: [{ code: { $in: neededUnits } }, { uqc: { $in: neededUnits } }] })
-      .select("code uqc")
-      .lean(),
-    CompanyUnit.find({
-      tenantKey: req.auth.tenantKey,
-      $or: [{ code: { $in: neededUnits } }, { uqc: { $in: neededUnits } }],
-    })
-      .select("code uqc")
-      .lean(),
-  ]);
-  const validUnits = new Set(
-    [...masterUnits, ...companyUnits]
-      .flatMap((row) => [upper(row.code), upper(row.uqc)])
-      .filter(Boolean),
-  );
-  validUnits.add("PCS");
-
-  const hsnCodes = [...new Set(submittedRows.map((row) => upper(row.hsnCode)).filter(Boolean))];
+  const [masterUnits,companyUnits]=await Promise.all([Unit.find({status:"ACTIVE"}).select("code uqc name").lean(),CompanyUnit.find({tenantKey:req.auth.tenantKey,status:"ACTIVE"}).select("code uqc name").lean()]);
+  const unitMap=new Map();for(const unit of [...masterUnits,...companyUnits])for(const key of [unit.code,unit.uqc,unit.name])if(key)unitMap.set(upper(key),upper(unit.code));
+  unitMap.set("PCS",unitMap.get("PCS")||"PCS");
+  const validUnits=new Set(unitMap.values());
+  const hsnCodes = [...new Set(submittedRows.map((row) => normalizeHsn(row.hsnCode)).filter(Boolean))];
   const hsnResults = await Promise.all(hsnCodes.map(async (code) => [code, await findHsnByCode(code)]));
   const hsnMap = new Map(hsnResults.filter(([, row]) => row));
 
@@ -564,10 +545,10 @@ router.post("/bulk-commit", async (req, res) => {
         category: cleanText(source.category),
         subCategory: cleanText(source.subCategory),
         warehouseId: resolveWarehouseId(source.warehouseId, warehouses),
-        hsnCode: upper(source.hsnCode),
+        hsnCode: normalizeHsn(source.hsnCode),
         gstRate: source.gstRate,
-        basicUnit: upper(source.basicUnit || "PCS"),
-        packingUnit: upper(source.packingUnit),
+        basicUnit: unitMap.get(upper(source.basicUnit || "PCS"))||upper(source.basicUnit || "PCS"),
+        packingUnit: unitMap.get(upper(source.packingUnit))||upper(source.packingUnit),
         qtyInBag: source.qtyInBag,
         openingStock: source.openingStock,
         openingRate: source.openingRate,
@@ -578,6 +559,7 @@ router.post("/bulk-commit", async (req, res) => {
         minStockAlert: source.minStockAlert,
         barcode: cleanText(source.barcode),
         status: upper(source.status || "ACTIVE"),
+        ...(admin&&source.openingStockByFY?{openingStockByFY:normalizeStockFyOpenings(source.openingStockByFY)}:{}),
         ...(admin ? { minimumProfitPct: source.minimumProfitPct } : {}),
       };
 
@@ -595,10 +577,9 @@ router.post("/bulk-commit", async (req, res) => {
       const gstWasProvided = hasValue(source.gstRate) || source.gstRate === 0;
       if (body.hsnCode) {
         const hsn = hsnMap.get(body.hsnCode);
-        if (!hsn) throw new Error(`HSN/SAC ${body.hsnCode} not found in MASTER`);
-        body.hsnCode = hsn.code || body.hsnCode;
-        body.hsnDescription = String(hsn.description || "");
-        if (!gstWasProvided) body.gstRate = Number(hsn.gstRate || 0);
+        body.hsnCode = normalizeHsn(hsn?.code || body.hsnCode);
+        body.hsnDescription = String(hsn?.description || "");
+        if (!gstWasProvided) body.gstRate = Number(hsn?.gstRate || 0);
       } else {
         body.hsnDescription = "";
         if (!gstWasProvided) body.gstRate = 0;
@@ -615,9 +596,12 @@ router.post("/bulk-commit", async (req, res) => {
       body.mrp = Number(body.mrp || 0);
       body.salePrice = Number(body.salePrice || body.mrp || 0);
       body.minStockAlert = Number(body.minStockAlert || 0);
-      body.currentStock = Number(source.currentStock ?? body.openingStock ?? 0);
-      if (admin) body.minimumProfitPct = Number(body.minimumProfitPct || 0);
+      body.currentStock = Number(body.openingStock ?? 0);
+      if (admin) body.minimumProfitPct = Number(body.minimumProfitPct ?? 3);
 
+      const categoryResult=await ensureCategory(req.auth.tenantKey,body.category,[body.subCategory]);
+      body.category=categoryResult.doc.name;
+      body.subCategory=categoryResult.doc.subcategories.find(x=>cleanText(x.name).toLowerCase()===body.subCategory.toLowerCase())?.name||body.subCategory;
       let existing = null;
       if (body.sku) {
         existing = await Product.findOne({ tenantKey: req.auth.tenantKey, sku: body.sku }).lean();
@@ -633,6 +617,8 @@ router.post("/bulk-commit", async (req, res) => {
       }
 
       if (existing) {
+        const openingDelta=Number(body.openingStock||0)-Number(existing.openingStock||0);
+        body.currentStock=Number(existing.currentStock??existing.openingStock??0)+openingDelta;
         const barcode = await syncBarcodeMetadata({
           tenantKey: req.auth.tenantKey,
           oldBarcode: existing.barcode,
@@ -662,7 +648,7 @@ router.post("/bulk-commit", async (req, res) => {
         } else {
           await Product.updateOne(
             { _id: existing._id, tenantKey: req.auth.tenantKey },
-            { $set: body },
+            { $set: Object.fromEntries(Object.entries(body).filter(([key])=>key!=="currentStock")), ...(openingDelta?{$inc:{currentStock:openingDelta}}:{}) },
             { runValidators: true },
           );
           updated += 1;
@@ -704,241 +690,16 @@ router.post("/bulk-commit", async (req, res) => {
     invalid: rejectedRows.length,
     rejectedRows,
   }, rejectedRows.length ? "Import completed with rows requiring correction" : "Product import completed");
-});
+}
+router.post("/bulk-commit",commitProductRows);
 
-router.post("/bulk-upload", upload.single("file"), async (req, res) => {
-  if (!req.file?.buffer) return fail(res, "Excel/CSV file is required", 400);
-
-  let rows;
-  try {
-    rows = readRows(req.file.buffer);
-  } catch {
-    return fail(res, "Unable to read Excel/CSV file", 400);
-  }
-  if (!rows.length) return fail(res, "Uploaded file has no rows", 400);
-
-  const fields = [
-    { key: "sku", label: "SKU", aliases: ["product code", "item code"], required: true },
-    { key: "name", label: "Product Name", aliases: ["product", "item", "name"], required: true },
-    { key: "category", label: "Category" },
-    { key: "subCategory", label: "Sub Category", aliases: ["subcategory", "sub-category"] },
-    { key: "hsnCode", label: "HSN / SAC", aliases: ["hsn", "hsn code", "sac", "hsn/sac"] },
-    { key: "gstRate", label: "GST %", aliases: ["gst rate", "gst"], type: "number" },
-    { key: "basicUnit", label: "Basic Unit", aliases: ["primary unit", "unit"] },
-    { key: "packingUnit", label: "Packing Unit", aliases: ["secondary unit", "bag unit"] },
-    { key: "qtyInBag", label: "Qty In Bag", aliases: ["quantity in bag", "secondary size", "pack qty"], type: "number" },
-    { key: "openingStock", label: "Opening Stock", type: "number" },
-    { key: "openingRate", label: "Opening Rate", type: "number" },
-    { key: "averagePurchasePrice", label: "Average Purchase Price", aliases: ["avg purchase price"], type: "number" },
-    { key: "landedCost", label: "Landed Cost", type: "number" },
-    { key: "mrp", label: "MRP", type: "number" },
-    { key: "salePrice", label: "Sale Price", aliases: ["selling price"], type: "number" },
-    { key: "minStockAlert", label: "Min Stock Alert", type: "number" },
-    { key: "minimumProfitPct", label: "Minimum Profit %", aliases: ["minimum margin", "min profit", "min margin"], type: "number" },
-    { key: "barcode", label: "Barcode", aliases: ["gtin", "ean"] },
-    { key: "status", label: "Status" },
-  ].filter((field) => isAdminAuth(req.auth) || field.key !== "minimumProfitPct");
-
-  const columns = resolveColumns(rows[0], fields);
-  const missing = fields
-    .filter((field) => field.required && !columns[field.key])
-    .map((field) => field.label);
-  if (missing.length) return fail(res, `Missing column(s): ${missing.join(", ")}`, 400);
-
-  const hsnCodes = [
-    ...new Set(rows.map((row) => upper(valueFor(row, columns.hsnCode))).filter(Boolean)),
-  ];
-  const hsnResults = await Promise.all(
-    hsnCodes.map(async (code) => [code, await findHsnByCode(code)]),
-  );
-  const hsnMap = new Map(hsnResults.filter(([, row]) => row));
-
-  const unitCodes = [
-    ...new Set(
-      rows
-        .flatMap((row) => [
-          upper(valueFor(row, columns.basicUnit)),
-          upper(valueFor(row, columns.packingUnit)),
-        ])
-        .filter(Boolean),
-    ),
-  ];
-  const [masterUnits, companyUnits] = await Promise.all([
-    Unit.find({ $or: [{ code: { $in: unitCodes } }, { uqc: { $in: unitCodes } }] })
-      .select("code uqc")
-      .lean(),
-    CompanyUnit.find({
-      tenantKey: req.auth.tenantKey,
-      $or: [{ code: { $in: unitCodes } }, { uqc: { $in: unitCodes } }],
-    })
-      .select("code uqc")
-      .lean(),
-  ]);
-  const validUnit = new Set(
-    [...masterUnits, ...companyUnits].flatMap((row) => [row.code, row.uqc].filter(Boolean)),
-  );
-
-  const errors = [];
-  const operations = [];
-
-  rows.forEach((raw, index) => {
-    const row = { tenantKey: req.auth.tenantKey };
-    for (const field of fields) {
-      const value = valueFor(raw, columns[field.key], field.type);
-      if (value !== undefined && value !== "") row[field.key] = value;
-    }
-
-    const gstWasProvided = row.gstRate !== undefined && row.gstRate !== "";
-    if(!cleanText(row.category)||!cleanText(row.subCategory)){errors.push({row:index+2,error:"Category and Sub Category are required"});return;}
-    row.sku = upper(row.sku);
-    row.hsnCode = upper(row.hsnCode);
-    row.basicUnit = upper(row.basicUnit || "PCS");
-    row.unit = row.basicUnit;
-    row.packingUnit = upper(row.packingUnit);
-    row.status = upper(row.status || "ACTIVE");
-
-    try {
-      normalizeNumericFields(row);
-    } catch (error) {
-      if (errors.length < 100) errors.push({ row: index + 2, error: error.message });
-      return;
-    }
-
-    if (!row.averagePurchasePrice) row.averagePurchasePrice = row.openingRate;
-    if (!row.landedCost) row.landedCost = row.averagePurchasePrice;
-    if (!row.salePrice) row.salePrice = row.mrp;
-    if (row.currentStock === undefined) row.currentStock = row.openingStock;
-
-    if (!row.sku || !row.name) {
-      if (errors.length < 100) {
-        errors.push({ row: index + 2, error: "SKU and Product Name are required" });
-      }
-      return;
-    }
-
-    if (row.hsnCode) {
-      const hsn = hsnMap.get(row.hsnCode);
-      if (!hsn) {
-        if (errors.length < 100) {
-          errors.push({ row: index + 2, error: `HSN/SAC ${row.hsnCode} not found in MASTER` });
-        }
-        return;
-      }
-      row.hsnCode = hsn.code || row.hsnCode;
-      row.hsnDescription = String(hsn.description || "");
-      if (!gstWasProvided) row.gstRate = Number(hsn.gstRate || 0);
-    } else {
-      row.hsnDescription = "";
-    }
-
-    for (const unit of [row.basicUnit, row.packingUnit].filter(Boolean)) {
-      if (unitCodes.length && !validUnit.has(unit) && unit !== "PCS") {
-        if (errors.length < 100) {
-          errors.push({ row: index + 2, error: `Unit ${unit} not found in DMS/MASTER Units` });
-        }
-        return;
-      }
-    }
-
-    operations.push({
-      updateOne: {
-        filter: { tenantKey: req.auth.tenantKey, sku: row.sku },
-        update: {
-          $set: { ...row, updatedAt: new Date() },
-          $setOnInsert: { createdAt: new Date() },
-        },
-        upsert: true,
-      },
-    });
-  });
-
-  if (!operations.length) return fail(res, "No valid product rows were found", 400, { errors });
-
-  let inserted = 0;
-  let updated = 0;
-  for (let i = 0; i < operations.length; i += 1000) {
-    const result = await Product.bulkWrite(operations.slice(i, i + 1000), { ordered: false });
-    inserted += result.upsertedCount || 0;
-    updated += result.modifiedCount || 0;
-  }
-
-  return ok(
-    res,
-    {
-      received: rows.length,
-      valid: operations.length,
-      inserted,
-      updated,
-      invalid: rows.length - operations.length,
-      errors,
-    },
-    "Product bulk upload completed",
-  );
-});
-
-router.post("/bulk-edit", async (req, res) => {
-  const ids = (req.body.selection?.ids || []).filter(Boolean);
-  if (!ids.length) return fail(res, "Select at least one product", 400);
-
-  const allowed = [
-    "category",
-    "subCategory",
-    "hsnCode",
-    "gstRate",
-    "basicUnit",
-    "packingUnit",
-    "qtyInBag",
-    "openingStock",
-    "openingRate",
-    "averagePurchasePrice",
-    "landedCost",
-    "mrp",
-    "salePrice",
-    "minStockAlert",
-    ...(isAdminAuth(req.auth) ? ["minimumProfitPct", "pricingScheme"] : []),
-    "status",
-  ];
-  const changes = {};
-  for (const key of allowed) {
-    if (req.body.changes?.[key] !== undefined && req.body.changes[key] !== "") {
-      changes[key] = req.body.changes[key];
-    }
-  }
-
-  const gstWasProvided = changes.gstRate !== undefined;
-  if (changes.hsnCode) changes.hsnCode = upper(changes.hsnCode);
-  if (changes.basicUnit) {
-    changes.basicUnit = upper(changes.basicUnit);
-    changes.unit = changes.basicUnit;
-  }
-  if (changes.packingUnit) changes.packingUnit = upper(changes.packingUnit);
-  if (changes.status) changes.status = upper(changes.status);
-
-  try {
-    normalizeNumericFields(changes);
-  } catch (error) {
-    return fail(res, error.message, 400);
-  }
-  if (!Object.keys(changes).length) return fail(res, "Enter at least one value to change", 400);
-
-  if (changes.hsnCode) {
-    const hsn = await findHsnByCode(changes.hsnCode);
-    if (!hsn) return fail(res, "Selected HSN/SAC does not exist in MASTER", 400);
-    changes.hsnCode = hsn.code || changes.hsnCode;
-    changes.hsnDescription = String(hsn.description || "");
-    if (!gstWasProvided) changes.gstRate = Number(hsn.gstRate || 0);
-  }
-
-  const result = await Product.updateMany(
-    { _id: { $in: ids }, tenantKey: req.auth.tenantKey },
-    { $set: changes },
-    { runValidators: true },
-  );
-  return ok(
-    res,
-    { matched: result.matchedCount, updated: result.modifiedCount },
-    `${result.modifiedCount} product(s) updated`,
-  );
+router.post("/bulk-upload", upload.single("file"), async (req,res)=>{
+  if(!req.file?.buffer)return fail(res,"Excel/CSV file is required",400);
+  let rows;try{rows=readRows(req.file.buffer)}catch{return fail(res,"Unable to read file",400)}
+  const fields=productUploadFields.filter(f=>isAdminAuth(req.auth)||f.key!=="minimumProfitPct");
+  const columns=resolveColumns(rows[0]||{},fields);
+  req.body={rows:rows.map((raw,i)=>{const row={_uploadRow:i+2};for(const f of fields){if(!hasValue(raw[columns[f.key]]))continue;row[f.key]=valueFor(raw,columns[f.key],f.type);}return row;})};
+  return commitProductRows(req,res);
 });
 
 router.post("/bulk-delete", async (req, res) => {
@@ -1158,13 +919,12 @@ router.put("/:id", async (req, res) => {
     changes.sku = nextSku;
 
     if (changes.hsnCode !== undefined) {
-      changes.hsnCode = upper(changes.hsnCode);
+      changes.hsnCode = normalizeHsn(changes.hsnCode);
       if (changes.hsnCode) {
         const hsn = await findHsnByCode(changes.hsnCode);
-        if (!hsn) return fail(res, `HSN/SAC ${changes.hsnCode} not found in MASTER`, 400);
-        changes.hsnCode = hsn.code || changes.hsnCode;
-        changes.hsnDescription = String(hsn.description || "");
-        if (!gstWasProvided) changes.gstRate = Number(hsn.gstRate || 0);
+        changes.hsnCode = normalizeHsn(hsn?.code || changes.hsnCode);
+        changes.hsnDescription = String(hsn?.description || "");
+        if (!gstWasProvided) changes.gstRate = Number(hsn?.gstRate || 0);
       } else {
         changes.hsnDescription = "";
         if (!gstWasProvided) changes.gstRate = 0;

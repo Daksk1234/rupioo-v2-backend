@@ -36,6 +36,7 @@ export function fyModels(db) {
     // after bill-level Discount + Charges.  This prevents edit/list/stock costing
     // from confusing the raw Basic Total with the actual taxable purchase value.
     netRate: Number, netTaxable: Number, billDiscountShare: Number, billChargeShare: Number,
+    priceListDiscountShare: Number, priceListDiscount: Schema.Types.Mixed,
     gstRateSnapshot: Number, cgst: Number, sgst: Number, igst: Number, tax: Number, lineTotal: Number, profitPct: Number, marginColor: String
   }, { _id: false });
 
@@ -327,13 +328,24 @@ export function fyModels(db) {
     { unique:true, partialFilterExpression:{ postingFingerprint:{ $type:"string" } } },
   );
 
+  // Internal stock-outward document. Kept separate from statutory sales and Proforma.
+  const challanItemSchema = new Schema({ productId: String, warehouseId: String, warehouseNameSnapshot: String, sku: String, nameSnapshot: String, qty: Number, unit: String, packingUnit: String, qtyInBag: Number, grossQty: Number, basicRate: Number, basicTotal: Number }, { _id: false });
+  const challanSchema = new Schema({ tenantKey: { type: String, index: true }, financialYear: String, challanNo: String, serial: Number, requestId: String, date: { type: Date, index: true }, customerGlobalId: String, customerNameSnapshot: String, addressSnapshot: String, warehouseId: String, warehouseNameSnapshot: String, companyNameSnapshot: String, purpose: String, remarks: String, items: [challanItemSchema], basicTotal: Number, status: { type: String, enum: ["POSTED", "CANCELLED"], default: "POSTED" }, createdBy: String, lastEditedBy: String, lastEditedAt: Date, editHistory: [Schema.Types.Mixed], cancelledBy: String, cancelledAt: Date, cancellationReason: String }, { timestamps: true });
+  challanSchema.index({ tenantKey: 1, challanNo: 1 }, { unique: true });
+  challanSchema.index({ tenantKey: 1, requestId: 1 }, { unique: true });
+  challanSchema.index({ tenantKey: 1, financialYear: 1, customerGlobalId: 1, status: 1, date: 1, serial: 1 });
+  // Standalone operational settlement register; never a general-ledger voucher.
+  const challanReceiptSchema = new Schema({ tenantKey: {type:String,required:true}, financialYear:String, requestId:{type:String,required:true}, date:{type:Date,required:true}, customerGlobalId:{type:String,required:true}, customerNameSnapshot:String, type:{type:String,enum:["RECEIPT","PAYMENT"],required:true}, amount:{type:Number,required:true,min:0.01}, remarks:String, status:{type:String,enum:["POSTED","CANCELLED"],default:"POSTED"}, createdBy:String, lastEditedBy:String, editHistory:[Schema.Types.Mixed], cancelledBy:String, cancelledAt:Date, cancellationReason:String }, {timestamps:true});
+  challanReceiptSchema.index({tenantKey:1,requestId:1},{unique:true});
+  challanReceiptSchema.index({tenantKey:1,financialYear:1,customerGlobalId:1,status:1,date:1});
+  const challanCounterSchema = new Schema({ _id: String, next: { type: Number, default: 0 } });
   const stockMovementSchema = new Schema({ tenantKey: String, financialYear: String, date: { type: Date, index: true }, productId: { type: String, index: true }, warehouseId: String, type: { type: String, index: true }, qtyIn: Number, qtyOut: Number, landedCost: Number, referenceId: String }, { timestamps: true });
   const expenseSchema = new Schema({ tenantKey: String, financialYear: String, expenseNo: { type: String, index: true }, date: { type: Date, index: true }, accountCode: { type: String, index: true }, amount: Number, nature: String, allocationMethod: String, branchId: String, productId: String, customerGlobalId: String, status: { type: String, default: "POSTED" } }, { timestamps: true });
 
   // Sales Person app orders are intentionally separate from posted Sales Invoices.
   const salesOrderItemSchema = new Schema({
     productId: { type: String, index: true }, sku: String, nameSnapshot: String, hsnSnapshot: String,
-    qty: Number, unit: String, packingUnit: String, qtyInBag: Number, listRate: Number,
+    qty: Number, unit: String, packingUnit: String, qtyInBag: Number, listRate: Number, basicRate: Number, saleRate: Number, mrpSnapshot: Number,
     rate: Number, gradeDiscountPct: Number, discountPct: Number, variableDiscountShare: Number, taxable: Number, gstRateSnapshot: Number, tax: Number, lineTotal: Number,
     // `gradeDiscountPct` has no default: old orders stored grade in discountPct.
     // Order lifecycle quantities. qty remains the immutable ordered quantity.
@@ -364,6 +376,7 @@ export function fyModels(db) {
     source: { type: String, enum: ["MANUAL", "REPEAT", "SUGGESTED", "WEB"], default: "MANUAL", index: true },
     repeatFromOrderNo: String, repeatFromInvoiceNo: String, items: [salesOrderItemSchema],
     subtotal: Number, discountTotal: Number, variableDiscountTotal: Number, appliedVariableDiscounts: [Schema.Types.Mixed], taxTotal: Number, grandTotal: Number, remarks: String,
+    taxableTotal: Number, roundOff: Number, chargeOptions: Schema.Types.Mixed, adjustments: [purchaseAdjustmentSchema], otherCharges: Number, gstType: String, transportAssignment: Schema.Types.Mixed, arn: String, noOfPackages: Number, deliveryBoy: String,
     // How the order entered the system. Direct cash/walk-in invoices do not create
     // SalesOrder rows and therefore remain completely independent of this workflow.
     orderChannel: { type: String, enum: ["DMS", "DMS_WEB", "CUSTOMER", "SALESPERSON_ON_BEHALF"], default: "DMS", index: true },
@@ -673,30 +686,37 @@ export function fyModels(db) {
   salespersonDayClosingSchema.index({ tenantKey: 1, financialYear: 1, closingNo: 1 }, { unique: true });
   salespersonDayClosingSchema.index({ tenantKey: 1, financialYear: 1, salespersonId: 1, dayKey: 1 }, { unique: true });
 
+  // Mongoose model registration can initialize collections/indexes automatically.
+  // Return lazy accessors so opening a year does not register all 27 models.
+  // Do not spread this object: spreading eagerly evaluates every getter.
   return {
-    LedgerEntry: get("LedgerEntry", ledgerEntrySchema),
-    SalesInvoice: get("SalesInvoice", salesInvoiceSchema),
-    PurchaseInvoice: get("PurchaseInvoice", purchaseInvoiceSchema),
-    Receipt: get("Receipt", receiptSchema),
-    Payment: get("Payment", paymentSchema),
-    VoucherEditAudit: get("VoucherEditAudit", voucherEditAuditSchema),
-    BookCorrection: get("BookCorrection", bookCorrectionSchema),
-    BookCorrectionAudit: get("BookCorrectionAudit", bookCorrectionAuditSchema),
-    ContraVoucher: get("ContraVoucher", contraVoucherSchema),
-    BankTransfer: get("BankTransfer", bankTransferSchema),
-    StockMovement: get("StockMovement", stockMovementSchema),
-    WarehouseTransfer: get("WarehouseTransfer", warehouseTransferSchema),
-    WarehouseClosing: get("WarehouseClosing", warehouseClosingSchema),
-    Expense: get("Expense", expenseSchema),
-    SalesOrder: get("SalesOrder", salesOrderSchema),
-    OrderEvent: get("OrderEvent", orderEventSchema),
-    OrderNotification: get("OrderNotification", orderNotificationSchema),
-    DeliveryRun: get("DeliveryRun", deliveryRunSchema),
-    CreditNote: get("CreditNote", creditNoteSchema),
-    PromiseToPay: get("PromiseToPay", promiseToPaySchema),
-    SalespersonCashMovement: get("SalespersonCashMovement", salespersonCashMovementSchema),
-    SalespersonDayClosing: get("SalespersonDayClosing", salespersonDayClosingSchema),
-    BankStatementImport: get("BankStatementImport", bankStatementImportSchema),
-    BankStatementRow: get("BankStatementRow", bankStatementRowSchema)
+    get LedgerEntry() { return get("LedgerEntry", ledgerEntrySchema); },
+    get SalesInvoice() { return get("SalesInvoice", salesInvoiceSchema); },
+    get PurchaseInvoice() { return get("PurchaseInvoice", purchaseInvoiceSchema); },
+    get Receipt() { return get("Receipt", receiptSchema); },
+    get Payment() { return get("Payment", paymentSchema); },
+    get VoucherEditAudit() { return get("VoucherEditAudit", voucherEditAuditSchema); },
+    get BookCorrection() { return get("BookCorrection", bookCorrectionSchema); },
+    get BookCorrectionAudit() { return get("BookCorrectionAudit", bookCorrectionAuditSchema); },
+    get ContraVoucher() { return get("ContraVoucher", contraVoucherSchema); },
+    get BankTransfer() { return get("BankTransfer", bankTransferSchema); },
+    get StockMovement() { return get("StockMovement", stockMovementSchema); },
+    get Challan() { return get("Challan", challanSchema); },
+    get ChallanReceipt() { return get("ChallanReceipt", challanReceiptSchema); },
+    get ChallanCounter() { return get("ChallanCounter", challanCounterSchema); },
+    get SalesOrderCounter() { return get("SalesOrderCounter", challanCounterSchema); },
+    get WarehouseTransfer() { return get("WarehouseTransfer", warehouseTransferSchema); },
+    get WarehouseClosing() { return get("WarehouseClosing", warehouseClosingSchema); },
+    get Expense() { return get("Expense", expenseSchema); },
+    get SalesOrder() { return get("SalesOrder", salesOrderSchema); },
+    get OrderEvent() { return get("OrderEvent", orderEventSchema); },
+    get OrderNotification() { return get("OrderNotification", orderNotificationSchema); },
+    get DeliveryRun() { return get("DeliveryRun", deliveryRunSchema); },
+    get CreditNote() { return get("CreditNote", creditNoteSchema); },
+    get PromiseToPay() { return get("PromiseToPay", promiseToPaySchema); },
+    get SalespersonCashMovement() { return get("SalespersonCashMovement", salespersonCashMovementSchema); },
+    get SalespersonDayClosing() { return get("SalespersonDayClosing", salespersonDayClosingSchema); },
+    get BankStatementImport() { return get("BankStatementImport", bankStatementImportSchema); },
+    get BankStatementRow() { return get("BankStatementRow", bankStatementRowSchema); }
   };
 }

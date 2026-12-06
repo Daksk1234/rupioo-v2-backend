@@ -75,7 +75,7 @@ async function normalizeDocument({ auth, body, type }) {
     const referenceModels = financialModels(tenantKey, financialYear);
     if (type === "CREDIT_NOTE") {
       referenceInvoice = await referenceModels.SalesInvoice.findOne({
-        _id: referenceDocumentId, tenantKey, financialYear, customerGlobalId: partyGlobalId, status: { $nin: ["DELETED", "CANCELLED"] },
+        _id: referenceDocumentId, tenantKey, financialYear, customerGlobalId: partyGlobalId, invoiceType: { $ne: "PERFORMA" }, status: { $nin: ["DELETED", "CANCELLED"] },
       }).lean();
     } else if (type === "DEBIT_NOTE") {
       referenceInvoice = await referenceModels.PurchaseInvoice.findOne({
@@ -418,7 +418,8 @@ async function issueSaved(req, res, type) {
     const party = await CustomerLink.findOne({ tenantKey: req.auth.tenantKey, globalCustomerId: note.partyGlobalId || note.customerGlobalId }).lean();
     if (type === "CREDIT_NOTE") {
       const invoiceId = note.referenceDocumentId || note.invoiceId;
-      const invoice = invoiceId ? await financialModels(req.auth.tenantKey, financialYear).SalesInvoice.findOne({ _id: invoiceId, tenantKey: req.auth.tenantKey, financialYear }).lean() : null;
+      const invoice = invoiceId ? await financialModels(req.auth.tenantKey, financialYear).SalesInvoice.findOne({ _id: invoiceId, tenantKey: req.auth.tenantKey, financialYear, invoiceType: { $ne: "PERFORMA" } }).lean() : null;
+      if (invoiceId && !invoice) return fail(res, "Referenced Sales Invoice not found", 404);
       await validateCreditNoteAgainstInvoice({ models: financialModels(req.auth.tenantKey, financialYear), tenantKey: req.auth.tenantKey, financialYear, invoice, note, excludeNoteId: note._id });
     }
     await issueDocument(note, party || {});

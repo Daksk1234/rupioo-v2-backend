@@ -79,7 +79,7 @@ async function settleCustody(req,ctx,order,kind){
   if(order.dispatchCustody?.settledAt)return;
   const warehouseId=S(order.mainWarehouseId);if(!warehouseId)throw forbid("Main Warehouse not found");
   if(order.dispatchCustody?.recordedAt){
-    for(const item of order.items||[]){const qty=N(item.packedQty)||N(item.qty);if(qty>0)await ctx.models.StockMovement.create({tenantKey:ctx.tenantKey,financialYear:ctx.fy,date:new Date(),productId:item.productId,warehouseId,type:kind==="RETURN"?"WAREHOUSE_RETURN_IN":"DELIVERY_CUSTODY_SETTLED_IN",qtyIn:qty,qtyOut:0,referenceId:order.orderNo})}
+    for(const item of order.items||[]){const qty=N(item.packedQty);if(qty>0)await ctx.models.StockMovement.create({tenantKey:ctx.tenantKey,financialYear:ctx.fy,date:new Date(),productId:item.productId,warehouseId,type:kind==="RETURN"?"WAREHOUSE_RETURN_IN":"DELIVERY_CUSTODY_SETTLED_IN",qtyIn:qty,qtyOut:0,referenceId:order.orderNo})}
   }else if(kind==="RETURN"){
     // Legacy dispatches without a custody-out movement must not double count stock.
     // The physical return is recorded in the custody audit, not as a second stock receipt.
@@ -91,9 +91,11 @@ async function deliver(req,ctx,order,payload){
   const run=await runFor(ctx,order);if(!run||!ownership(req.auth,run))throw forbid("Only assigned Delivery Boy can deliver this order",403);
   const stop=run.stops.find(s=>S(s.orderId)===String(order._id));if(!stop||!["PENDING","STARTED","ARRIVED"].includes(stop.status))throw forbid("Stop already completed or no longer active");
   const invoice=await link(ctx,order);if(!invoice||invoice.status!=="POSTED")throw forbid("Posted order invoice is required");
+  const billed=new Map();for(const line of invoice.items||[]){const key=S(line.productId);billed.set(key,N(billed.get(key))+N(line.qty));}
   // Check stock BEFORE consuming customer's OTP or changing any custody records.
   for(const item of order.items||[]){
-    const qty=N(item.invoicedQty)||N(item.packedQty)||N(item.qty);
+    const qty=N(billed.get(S(item.productId)));
+    if(!(qty>0))continue;
     const product=await Product.findOne({_id:item.productId,tenantKey:ctx.tenantKey}).select("name currentStock").lean();
     if(!product||N(product.currentStock)+0.000001<qty)throw forbid(`${item.nameSnapshot}: current stock is below the delivered quantity; reconcile before verification`);
   }
@@ -116,7 +118,7 @@ async function deliver(req,ctx,order,payload){
     stop.transporterId=tId;stop.transporterNameSnapshot=transporter.name||transporter.title||"Transporter";stop.status="HANDED_TO_TRANSPORTER";
   }
   await settleCustody(req,ctx,order,"DELIVERED");
-  for(const item of order.items||[]){const qty=N(item.invoicedQty)||N(item.packedQty)||N(item.qty);if(!(qty>0))continue;
+  for(const item of order.items||[]){const qty=N(billed.get(S(item.productId)));if(!(qty>0)){if(N(item.reservedQty)>0){await Product.updateOne({_id:item.productId,tenantKey:ctx.tenantKey},{$inc:{reservedStock:-N(item.reservedQty)}});await Product.updateOne({_id:item.productId,tenantKey:ctx.tenantKey,reservedStock:{$lt:0}},{$set:{reservedStock:0}});}item.reservedQty=0;continue;}
     const product=await Product.findOneAndUpdate({_id:item.productId,tenantKey:ctx.tenantKey,currentStock:{$gte:qty}},{$inc:{currentStock:-qty,reservedStock:-N(item.reservedQty)}},{new:true});if(!product)throw forbid(`${item.nameSnapshot}: insufficient stock for final delivery`);
     if(N(product.reservedStock)<0)await Product.updateOne({_id:product._id},{$set:{reservedStock:0}});
     await ctx.models.StockMovement.create({tenantKey:ctx.tenantKey,financialYear:ctx.fy,date:new Date(),productId:item.productId,warehouseId:order.mainWarehouseId||order.warehouseId||"",type:"DELIVERY_SALE",qtyIn:0,qtyOut:qty,referenceId:invoice.invoiceNo});item.reservedQty=0;

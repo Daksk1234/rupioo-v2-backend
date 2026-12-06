@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import {randomUUID} from 'node:crypto';
 import {CompanyTargetPlan} from '../models/companyTargetPlan.js';
 import {Target,CustomerLink,User,Product,Role} from '../models/index.js';
@@ -6,13 +7,13 @@ import {financialYearFromDate} from '../utils/financialYear.js';
 import {validDiscountDate} from './variableDiscountService.js';
 import {targetRound} from './targetPlanning.js';
 import {debtorPartyFilter} from '../utils/salesCustomer.js';
-import {COMPANY_TARGET_SOURCE,capacityHierarchy,normalizeCompanyTarget,allocateCompanyTarget,reviseTargetBranch,reviseTargetMonth,targetFilterBounds,targetPeriodSummary,rollupTargetLeaves} from './companyTargetEngine.js';
+import {COMPANY_TARGET_SOURCE,capacityHierarchy,normalizeCompanyTarget,allocateCompanyTarget,reviseTargetBranch,reviseTargetMonth,targetFilterBounds,targetPeriodSummary,rollupTargetLeaves,attachPendingTargetCustomers} from './companyTargetEngine.js';
 import {salesDepartmentRoles,validateTargetOwners,assertNewYearStart,currentTargetMonth} from './targetDepartmentRules.js';
 export {CompanyTargetPlan};
 export async function targetSalesDepartment(tenantKey){
   return salesDepartmentRoles(await Role.find({tenantKey,status:'ACTIVE',hierarchyOrder:{$gt:0}}).select('name code departmentId hierarchyOrder').lean());
 }
-export async function readTargetSales({tenantKey,from,to,customerIds},{modelsFor=financialModels,collectionExists=financialCollectionExists}={}){
+export async function readTargetSales({tenantKey,from,to,customerIds,excludeInvoiceId},{modelsFor=financialModels,collectionExists=financialCollectionExists}={}){
   if(!validDiscountDate(from)||!validDiscountDate(to))throw new Error('Choose valid sales history dates');
   if(to<from)return {sales:[],products:[]};
   const first=Number(financialYearFromDate(from).slice(0,4)),last=Number(financialYearFromDate(to).slice(0,4));
@@ -22,7 +23,8 @@ export async function readTargetSales({tenantKey,from,to,customerIds},{modelsFor
     const financialYear=`${year}-${String((year+1)%100).padStart(2,'0')}`;
     if(!await collectionExists(tenantKey,financialYear,'salesinvoices'))continue;
     const {SalesInvoice}=modelsFor(tenantKey,financialYear);
-    const match={tenantKey,financialYear,status:'POSTED',invoiceType:{$ne:'PERFORMA'},date:{$gte:new Date(`${from}T00:00:00Z`),$lte:new Date(`${to}T23:59:59.999Z`)},...(customerIds?{customerGlobalId:{$in:customerIds}}:{})};
+    const match={tenantKey,financialYear,status:{$in:['POSTED','COMPLETED']},invoiceType:{$ne:'PERFORMA'},workflowStatus:{$nin:['CANCELLED','DELETED','PERFORMA']},date:{$gte:new Date(`${from}T00:00:00Z`),$lte:new Date(`${to}T23:59:59.999Z`)},...(customerIds?{customerGlobalId:{$in:customerIds}}:{})};
+    if(excludeInvoiceId&&mongoose.isValidObjectId(excludeInvoiceId))match._id={$ne:new mongoose.Types.ObjectId(excludeInvoiceId)};
     const rows=await SalesInvoice.aggregate([{$match:match},{$facet:{sales:[{$group:{_id:{customer:'$customerGlobalId'},sales:{$sum:'$subtotal'}}}],products:[{$unwind:'$items'},{$group:{_id:{customer:'$customerGlobalId',product:'$items.productId'},qty:{$sum:'$items.qty'},amount:{$sum:'$items.taxable'}}}]}}]);
     // Each call already has exact date bounds. Customer aggregates keep the
     // response bounded even when a scheme spans several years of invoices.
@@ -74,9 +76,23 @@ export async function publishCompanyTarget(plan,config,nodes,{actorId,action='AL
   if(!saved)throw Object.assign(new Error('This target was changed by another user. Refresh before applying your changes.'),{statusCode:409});
   return saved;
 }
+async function pendingTargetCustomers(plan,nodes){
+  const owners=nodes.filter(n=>n.hierarchyRole==='SALES_PERSON').map(n=>n.entityId);
+  if(!owners.length||plan.endsOn.slice(0,7)<currentTargetMonth())return [];
+  const existing=nodes.filter(n=>n.level==='CUSTOMER').map(n=>n.entityId);
+  return CustomerLink.find({tenantKey:plan.tenantKey,status:'ACTIVE',systemKey:{$ne:'CASH'},...debtorPartyFilter,salespersonId:{$in:owners},globalCustomerId:{$nin:existing}}).select('globalCustomerId localName salespersonId').lean();
+}
 export async function reviseCompanyTarget(plan,nodeKey,body,actorId){
   if(Number(body.expectedVersion)!==Number(plan.version))throw Object.assign(new Error('This target changed. Refresh before editing.'),{statusCode:409});
-  const nodes=await activeTargetNodes(plan),config=structuredClone(plan.config);
+  let nodes=await activeTargetNodes(plan);const config=structuredClone(plan.config);
+  if(!nodes.some(n=>n.nodeKey===nodeKey)&&nodeKey.startsWith("CUSTOMER:")&&body.month){
+    nodes=attachPendingTargetCustomers(nodes,await pendingTargetCustomers(plan,nodes),currentTargetMonth(),nodeKey);
+    const added=nodes.find(n=>n.nodeKey===nodeKey);
+    if(!added)throw new Error("Customer is not assigned to an active salesperson in this target plan");
+    if(config.targetType==="PRODUCT"?!body.productTargets?.some(p=>Number(p.primaryQty)>0||Number(p.secondaryQty)>0):!(Number(body.amount)>0))throw new Error("Enter a positive customer target before assigning");
+    delete added.pendingAssignment;
+    config.customerIds=[...new Set([...(config.customerIds||[]),added.entityId])];
+  }
   if(body.month&&String(body.month)<currentTargetMonth())throw new Error("Completed month targets cannot be edited");
   if(!body.month&&nodes.some(node=>node.monthly.some(row=>row.month<currentTargetMonth())))throw new Error("Edit an individual current or upcoming month to preserve completed months");
   if(body.month&&body.capacityWeights)throw new Error("Monthly edits cannot change scheme capacity weights");
@@ -94,7 +110,7 @@ export async function reviseCompanyTarget(plan,nodeKey,body,actorId){
   return publishCompanyTarget(plan,config,revised,{actorId,nodeKey,action:body.month?'REVISE_MONTH':'REVISE_BRANCH',note:String(body.note||'').slice(0,300)});
 }
 export async function companyTargetWorkspace(plan,filters={},scope={}){
-  const bounds=targetFilterBounds(plan.config,filters),nodes=await activeTargetNodes(plan),ids=nodes.find(node=>node.nodeKey==='COMPANY')?.customerIds||[];
+  const bounds=targetFilterBounds(plan.config,filters),savedNodes=await activeTargetNodes(plan),nodes=attachPendingTargetCustomers(savedNodes,await pendingTargetCustomers(plan,savedNodes),currentTargetMonth()),ids=nodes.find(node=>node.nodeKey==='COMPANY')?.customerIds||[];
   const today=new Date().toISOString().slice(0,10),to=bounds.to<today?bounds.to:today;
   const actual=to>=bounds.from?await readTargetSales({tenantKey:plan.tenantKey,from:bounds.from,to,customerIds:scope.customerIds||ids}):{sales:[],products:[]};
   const scopedRoot=scope.nodeKey?nodes.find(node=>node.nodeKey===scope.nodeKey):null;

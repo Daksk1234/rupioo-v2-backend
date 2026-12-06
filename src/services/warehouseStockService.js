@@ -57,7 +57,7 @@ export async function warehouseStockSnapshot({tenantKey,financialYear,warehouseI
     row.inward+=qtyIn;
     if(type.includes("TRANSFER")){row.transferIn+=qtyIn;row.transferOut+=qtyOut;}
     else if(type.includes("PURCHASE")||type==="INWARD")row.purchaseIn+=qtyIn;
-    if(type==="SALE"||type==="ORDER_SALE"||type==="DELIVERY_SALE")row.outward+=qtyOut;
+    if(type==="SALE"||type==="ORDER_SALE"||type==="DELIVERY_SALE"||type==="CHALLAN_OUT")row.outward+=qtyOut;
     else if(!type.includes("TRANSFER"))row.otherOut+=qtyOut;
   }
   for(const row of byId.values()){

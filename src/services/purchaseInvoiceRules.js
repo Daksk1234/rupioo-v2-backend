@@ -25,7 +25,7 @@ export function allocatePurchaseTax(items, billTax, gstType) {
     const summaryRow = summary.rows.find(row => !row.isCharge && row.hsn === String(group[0].hsnSnapshot || "NA") && row.rate === Number(group[0].gstRateSnapshot));
     const total = summaryRow?.tax || 0;
     const centralTax=gstType === "CGST_SGST" ? round2(total/2) : 0;
-    const taxes = allocateMoney(total, group.map(item => item.taxable));
+    const taxes = allocateMoney(total, group.map(item => Math.max(0, Number(item.taxable)-Number(item.priceListDiscountShare||0))));
     group.forEach((item,index)=>{
       item.netTax = taxes[index];
     });

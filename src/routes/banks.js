@@ -1,3 +1,5 @@
+import { parseBookDate } from "../utils/bookDate.js";
+import {loadFinancialPartyUsers} from "../services/financialPartyMaster.js";
 import { buildBookMonthSummary } from "../services/bookMonthSummary.js";
 import {applyBankCorrections} from "../services/superadminBookCorrectionRules.js";
 import { bankAccountOpening, bankStatementNext, bankTransferMovement } from "../services/bankStatementBalanceRules.js";
@@ -121,42 +123,8 @@ function financialYearBounds(financialYear) {
 // Bank-statement dates represent calendar days, never instants in a time zone.
 // Using new Date(y, m, d) on an IST server turns 31-05-2025 into
 // 2025-05-30T18:30:00.000Z, so the review UI sees 30 May. Always store
-// Excel/CSV calendar dates as UTC midnight of the SAME entered day.
-function statementCalendarDate(year, month, day) {
-  const y = Number(year), m = Number(month), d = Number(day);
-  if (![y,m,d].every(Number.isInteger) || y < 1900 || y > 9999 || m < 1 || m > 12 || d < 1 || d > 31) return null;
-  const date = new Date(Date.UTC(y, m - 1, d));
-  return date.getUTCFullYear() === y && date.getUTCMonth() + 1 === m && date.getUTCDate() === d ? date : null;
-}
-
-function parseStatementDate(value) {
-  if (value instanceof Date) {
-    return Number.isNaN(value.getTime()) ? null : statementCalendarDate(value.getUTCFullYear(), value.getUTCMonth() + 1, value.getUTCDate());
-  }
-  const text = clean(value);
-  if (!text) return null;
-  // Excel/CSV: DD-MM-YYYY, DD/MM/YYYY (existing compatibility).
-  let match = /^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})$/.exec(text);
-  if (match) {
-    const dmy = statementCalendarDate(match[3], match[2], match[1]);
-    if (dmy) return dmy;
-    // Unambiguous Excel US display format (e.g. 5/31/2025). Never reinterpret
-    // an ambiguous date such as 5/6/2025: DD/MM retains priority.
-    if (text.includes("/") && Number(match[2]) > 12 && Number(match[1]) <= 12)
-      return statementCalendarDate(match[3], match[1], match[2]);
-    return null;
-  }
-  // ISO YYYY-MM-DD, also accept YYYY/MM/DD (existing compatibility).
-  match = /^(\d{4})[\/-](\d{1,2})[\/-](\d{1,2})$/.exec(text);
-  if (match) return statementCalendarDate(match[1], match[2], match[3]);
-  // Existing API clients can send a full ISO timestamp. Its date prefix is
-  // authoritative; do not re-interpret it using the server's local zone.
-  match = /^(\d{4})-(\d{2})-(\d{2})T/.exec(text);
-  if (match) return statementCalendarDate(match[1], match[2], match[3]);
-  // Preserve historical support for other human-readable Excel date formats.
-  const parsed = new Date(text);
-  return Number.isNaN(parsed.getTime()) ? null : statementCalendarDate(parsed.getFullYear(), parsed.getMonth() + 1, parsed.getDate());
-}
+// Statement dates are UTC calendar days.
+const parseStatementDate = parseBookDate;
 
 function parseStatementAmount(value,{signedBalance=false}={}) {
   if (value === null || value === undefined || clean(value) === "") return null;
@@ -271,9 +239,7 @@ const normalizeBankAccountKey = (value) => clean(value).toUpperCase().replace(/[
 async function buildSmartPartyMatcher(tenantKey,{excludeBankAccountId=""}={}) {
   const [links,users,userLedgers,customerLedgers,bankAccounts] = await Promise.all([
     CustomerLink.find({tenantKey,status:{$nin:["INACTIVE","DEACTIVATED"]}}).lean(),
-    User.find({tenantKey,status:"ACTIVE"})
-      .select("name email mobile accountType tallyAccountTypeName tallyAccountTypeCode accountingRequired accountingMappings bankDetails loginEnabled systemManaged systemKey")
-      .lean(),
+    loadFinancialPartyUsers(tenantKey,"name email mobile role ledgerNodeKind accountType tallyAccountTypeName tallyAccountTypeCode accountingRequired accountingMappings bankDetails loginEnabled systemManaged systemKey"),
     CompanyLedger.find({tenantKey,ownerType:"USER",status:{$ne:"INACTIVE"}}).lean(),
     CompanyLedger.find({tenantKey,ownerType:"CUSTOMER",status:{$ne:"INACTIVE"}}).lean(),
     BankAccount.find({tenantKey,status:"ACTIVE"}).select("bankAccountId bankName accountHolderName accountNumber accountNumberNormalized accountType ledgerId ifsc").lean()
@@ -402,7 +368,7 @@ async function buildSmartPartyMatcher(tenantKey,{excludeBankAccountId=""}={}) {
   // out of party/AI matching so ordinary customer receipts retain their party.
   registerEntry({
     ref:"CASH:COMPANY",ownerType:"INTERNAL_CASH",ownerId:tenantKey,
-    preferred:"Company Cash-in-Hand (Contra)",aliases:[],accountNumbers:[],
+    preferred:"CASH",aliases:[],accountNumbers:[],
     partyAccountCode:"SYS_CASH",ledgerId:"",accountTypeLabel:"INTERNAL CONTRA",
   });
 
@@ -573,7 +539,6 @@ function manualTransactionFilter(tenantKey,financialYear,bankAccountId){
     tenantKey,financialYear,bankAccountId,
     status:"POSTED",
     mode:{$ne:"CASH"},
-    $and:[{$or:[{collectionSource:{$ne:'SALESPERSON_APP'}},{ledgerPostedAt:{$ne:null}}]}],
     $or:[
       {statementImportId:{$exists:false}},
       {statementImportId:""},
@@ -597,9 +562,9 @@ export async function loadPostedBankMovements({tenantKey,financialYear,bankAccou
     BankStatementRow.find({
       tenantKey,financialYear,bankAccountId,
       transactionId:{$nin:[null,""]},
-      classification:{$nin:["DELETED","CANCELLED","REVERSED"]},
+      classification:{$in:["POSTED","SUSPENSE","UNMATCHED"]},
     }).select("_id importId rowNo date debit credit runningBalance transactionId transactionType createdAt").lean(),
-    Receipt.find(manualFilter).select("_id receiptNo bankLedgerTransactionId date chequeBankReceivedDate amount runningBalance createdAt").lean(),
+    Receipt.find({...manualFilter,$and:[{$or:[{collectionSource:{$ne:'SALESPERSON_APP'}},{ledgerPostedAt:{$ne:null}}]}]}).select("_id receiptNo bankLedgerTransactionId date chequeBankReceivedDate amount runningBalance createdAt").lean(),
     Payment.find(manualFilter).select("_id paymentNo date amount runningBalance createdAt").lean(),
     ContraVoucher.find({tenantKey,financialYear,bankAccountId,status:"POSTED"}).select("_id contraNo date direction amount runningBalance createdAt").lean(),
     BankTransfer.find({tenantKey,financialYear,status:"POSTED",$or:[{fromBankAccountId:bankAccountId},{toBankAccountId:bankAccountId}]}).lean(),
@@ -670,13 +635,21 @@ async function recalculatePostedBankRunningBalances({tenantKey,financialYear,ban
   const movements=await loadPostedBankMovements({tenantKey,financialYear,bankAccountId:bank.bankAccountId});
   if(!movements.length)return {updated:0,closingBalance:round2(openingSigned)};
 
-  const {BankStatementRow,Receipt,Payment,ContraVoucher,BankTransfer}=financialModels(tenantKey,financialYear);
+  const {BankStatementRow,BankStatementImport,Receipt,Payment,ContraVoucher,BankTransfer}=financialModels(tenantKey,financialYear);
+  const importBalances=new Map();
   const statementOps=[],receiptOps=[],paymentOps=[],contraOps=[],transferOps=[];
   let running=round2(openingSigned);
 
   for(const movement of movements){
+    const previous=running;
     running=bankStatementNext(running,movement.debit,movement.credit);
     if(movement.kind==="STATEMENT"){
+      const importId=clean(movement.doc.importId);
+      if(importId){
+        const snapshot=importBalances.get(importId)||{openingBalance:previous};
+        snapshot.closingBalance=running;
+        importBalances.set(importId,snapshot);
+      }
       statementOps.push({updateOne:{filter:{_id:movement.doc._id},update:{$set:{runningBalance:running}}}});
       if(clean(movement.doc.transactionId)){
         if(upper(movement.doc.transactionType)==="RECEIPT"){
@@ -705,6 +678,10 @@ async function recalculatePostedBankRunningBalances({tenantKey,financialYear,ban
     transferOps.length?BankTransfer.bulkWrite(transferOps,{ordered:false}):null,
   ]);
 
+  // Keep historical import summaries in sync; do not modify draft imports or journals.
+  if(importBalances.size)await BankStatementImport.bulkWrite([...importBalances].map(([importId,snapshot])=>({
+    updateOne:{filter:{tenantKey,financialYear,bankAccountId:bank.bankAccountId,importId,status:{$in:["SUBMITTED","SUBMITTED_WITH_ERRORS"]}},update:{$set:snapshot}},
+  })),{ordered:false});
   return {updated:movements.length,closingBalance:round2(running)};
 }
 
@@ -1008,21 +985,21 @@ router.get("/transactions", async (req,res)=>{
     ])];delete paymentFilter.$or;
   }
   const [statementRows,manualReceipts,manualPayments,manualContras,manualTransfers,journalRows]=await Promise.all([
-    BankStatementRow.find(statementFilter).sort({date:-1,rowNo:-1}).limit(5000).lean(),
-    Receipt.find(receiptFilter).sort({date:-1,createdAt:-1}).limit(5000).lean(),
-    Payment.find(paymentFilter).sort({date:-1,createdAt:-1}).limit(5000).lean(),
+    BankStatementRow.find(statementFilter).sort({date:-1,rowNo:-1}).lean(),
+    Receipt.find(receiptFilter).sort({date:-1,createdAt:-1}).lean(),
+    Payment.find(paymentFilter).sort({date:-1,createdAt:-1}).lean(),
     ContraVoucher.find({tenantKey:req.auth.tenantKey,financialYear,
       bankAccountId:bankAccountId||{$nin:[null,""]},status:"POSTED",
       ...(dateFilter?{$and:[scopeFor('CTR')]}:{}),
       ...(rx?matchesSource('CTR',[{remarks:rx},{reference:rx},{contraNo:rx}]):{}),
-    }).sort({date:-1,createdAt:-1}).limit(5000).lean(),
+    }).sort({date:-1,createdAt:-1}).lean(),
     BankTransfer.find({tenantKey:req.auth.tenantKey,financialYear,status:"POSTED",
       ...(bankAccountId?{$or:[{fromBankAccountId:bankAccountId},{toBankAccountId:bankAccountId}]}:{}),
       ...((dateFilter||rx)?{$and:[
         ...(dateFilter?[scopeFor('BTR')]:[]),
         ...(rx?[matchesSource('BTR',[{remarks:rx},{reference:rx},{transferNo:rx}])]:[]),
       ]}:{}),
-    }).sort({date:-1,createdAt:-1}).limit(5000).lean(),
+    }).sort({date:-1,createdAt:-1}).lean(),
     loadBankJournalRows({tenantKey:req.auth.tenantKey,financialYear,bankAccountId}),
   ]);
   const merged=[
@@ -1056,10 +1033,12 @@ router.get("/transactions", async (req,res)=>{
   ];
   const reportBank=bankAccountId?await BankAccount.findOne({tenantKey:req.auth.tenantKey,bankAccountId}).lean():null;
   const movementOrder=new Map();
+  let fullBankMovements=null;
   if(reportBank){
     const opening=openingForYear(reportBank,financialYear);let running=opening.exists?signedOpeningValue(opening):0;
     const balances=new Map();
-    for(const movement of await loadPostedBankMovements({tenantKey:req.auth.tenantKey,financialYear,bankAccountId,journalRows})){
+    fullBankMovements=await loadPostedBankMovements({tenantKey:req.auth.tenantKey,financialYear,bankAccountId,journalRows});
+    for(const movement of fullBankMovements){
       running=bankStatementNext(running,movement.debit,movement.credit);balances.set(movement._listId,running);
       movementOrder.set(movement._listId,movementOrder.size);
     }
@@ -1094,11 +1073,11 @@ router.get("/transactions", async (req,res)=>{
     const bank=reportBank;
     const opening=bank?openingForYear(bank,financialYear):{exists:false};
     const openingSigned=opening.exists?signedOpeningValue(opening):0;
-    monthlySummaries=buildBookMonthSummary({financialYear,openingBalance:openingSigned,rows:corrected});
+    monthlySummaries=buildBookMonthSummary({financialYear,openingBalance:openingSigned,rows:fullBankMovements??corrected});
   }
   const totalDebit=round2(corrected.reduce((n,row)=>n+Number(row.debit||0),0));
   const totalCredit=round2(corrected.reduce((n,row)=>n+Number(row.credit||0),0));
-  const total=corrected.length,items=corrected.slice((page-1)*limit,page*limit);
+  const total=corrected.length,allRows=String(req.query.allRows||"")==="1",items=allRows?corrected:corrected.slice((page-1)*limit,page*limit);
   const bankIds=[...new Set(items.map(x=>x.bankAccountId).filter(Boolean))];
   const banks=bankIds.length?await BankAccount.find({tenantKey:req.auth.tenantKey,bankAccountId:{$in:bankIds}}).select("bankAccountId bankName accountNumber").lean():[];
   const bm=new Map(banks.map(x=>[String(x.bankAccountId),x]));
@@ -1108,8 +1087,8 @@ router.get("/transactions", async (req,res)=>{
   const partyRefs=[...new Set(items.map(x=>x.matchedPartyGlobalId).filter(x=>x&&x!=="SUSPENSE"))];
   const userIds=[...new Set(items.flatMap(x=>{const batch=im.get(String(x.importId||x.statementImportId||""));return [x.createdBy,x.submittedBy,batch?.submittedBy,batch?.importedBy].filter(Boolean)}))];
   const [partyMap,userMap]=await Promise.all([resolvePartyDisplayMap(req.auth.tenantKey,partyRefs),resolveUserDisplayMap(req.auth.tenantKey,userIds)]);
-  const enriched=items.map(x=>{const batch=im.get(String(x.importId||x.statementImportId||""));const partyRef=String(x.matchedPartyGlobalId||"");const partyName=x.matchedPartyName||x.partyName||partyMap.get(partyRef)?.name||"";const userId=String(x.submittedBy||batch?.submittedBy||x.createdBy||batch?.importedBy||"");const userName=x.submittedByNameSnapshot||batch?.submittedByNameSnapshot||x.createdByNameSnapshot||batch?.importedByNameSnapshot||userMap.get(userId)||userId;return {...x,matchedPartyName:partyName,partyNameDisplay:partyName,userNameDisplay:userName,bankNameSnapshot:x.bankNameSnapshot||bm.get(String(x.bankAccountId))?.bankName||"",bankAccountNumberSnapshot:bm.get(String(x.bankAccountId))?.accountNumber||""}});
-  return ok(res,{items:enriched,monthlySummaries,totals:{debit:totalDebit,credit:totalCredit,scope:"CURRENT_FILTERS",possiblyTruncated:total>=5000},meta:{page,limit,total,pages:Math.max(1,Math.ceil(total/limit))}});
+  const enriched=items.map(x=>{const batch=im.get(String(x.importId||x.statementImportId||""));const partyRef=String(x.matchedPartyGlobalId||"");const partyName=partyRef==="CASH:COMPANY"?"CASH":(x.matchedPartyName&&x.matchedPartyName!==partyRef?x.matchedPartyName:partyMap.get(partyRef)?.name||x.partyName||x.matchedPartyName||"");const userId=String(x.submittedBy||batch?.submittedBy||x.createdBy||batch?.importedBy||"");const userName=x.submittedByNameSnapshot||batch?.submittedByNameSnapshot||x.createdByNameSnapshot||batch?.importedByNameSnapshot||userMap.get(userId)||userId;return {...x,matchedPartyName:partyName,partyNameDisplay:partyName,userNameDisplay:userName,bankNameSnapshot:x.bankNameSnapshot||bm.get(String(x.bankAccountId))?.bankName||"",bankAccountNumberSnapshot:bm.get(String(x.bankAccountId))?.accountNumber||""}});
+  return ok(res,{items:enriched,monthlySummaries,totals:{debit:totalDebit,credit:totalCredit,scope:"CURRENT_FILTERS",possiblyTruncated:false},meta:allRows?{page:1,limit:total,total,pages:1}:{page,limit,total,pages:Math.max(1,Math.ceil(total/limit))}});
 });
 
 // Ledger is source-verified on every read. This admin-only reconciliation
@@ -1182,7 +1161,7 @@ router.post("/transactions/bulk-delete",async(req,res,next)=>{
     // Imported statements are removed via reconciliation. Direct DMS vouchers
     // must use the per-row VOID endpoint, which preserves their audit trail.
     if(ids.some(token=>!/^BST:[a-f0-9]{24}$/i.test(clean(token))))
-      return fail(res,"Bulk Delete supports imported bank statement rows only. For direct receipts/payments use each row's Delete icon (audited void). Contra transfers require source reconciliation.",409);
+      return fail(res,"Bulk Delete supports imported bank statement rows only. For direct receipts/payments use each row's Delete icon. Contra transfers require source reconciliation.",409);
     const result=await deleteBankTransactionIds({tenantKey:req.auth.tenantKey,financialYear,ids});
     return ok(res,result,`${result.deleted} bank transaction(s) deleted`);
   }catch(error){return next(error);}
@@ -1202,7 +1181,7 @@ router.post("/:id/statement-preview", upload.single("file"), async (req,res,next
     const isCsv=/\.csv$/i.test(clean(req.file.originalname))||/csv/i.test(clean(req.file.mimetype));
     let rawRows;
     // Respect the displayed date format in formatted Excel date cells.
-    try{rawRows=readRows(req.file.buffer,{preserveText:isCsv,formattedDates:!isCsv});}
+    try{rawRows=readRows(req.file.buffer,{preserveText:isCsv,formattedDates:!isCsv,canonicalDates:true});}
     catch{return fail(res,"Unable to read bank statement file",400);}
     if(!rawRows.length)return fail(res,"Uploaded bank statement has no rows",400);
 
@@ -1409,9 +1388,7 @@ router.put("/:id/statement-review/:importId", async (req,res,next)=>{
       let selected=null;
       if(requested&&requested!=="SUSPENSE")selected=matcher.byId.get(requested)||null;
       if(requested&&requested!=="SUSPENSE"&&!selected){
-        const recovered=matcher.detect({remarks,partyHint:extractPartyHintFromRemarks(remarks)});
-        selected=recovered.entry||null;
-        requested=selected?.ref||"SUSPENSE";
+        validation.push({row:doc.rowNo,error:"Selected party is no longer available. Choose an active account or Suspense explicitly."});
       }
 
       prepared.push({

@@ -1,4 +1,5 @@
 import { financialModels } from "./accountingService.js";
+import { loadEffectiveLedgerRows } from "./effectiveLedgerRows.js";
 import { canonicalBankType, inspectBankLedgerRows } from "./bankLedgerIntegrityService.js";
 
 const clean = (v) => String(v ?? "").trim();
@@ -16,7 +17,7 @@ const keyOf = (type, id) => `${upper(canonicalBankType(type))}|${clean(id)}`;
 
 async function currentYearRows({ tenantKey, financialYear, customerGlobalId }) {
   const fy = normalizeFY(financialYear);
-  const { LedgerEntry, SalesInvoice, Receipt, CreditNote, BankStatementRow } = financialModels(tenantKey, fy);
+  const { LedgerEntry, SalesInvoice, Receipt, CreditNote, BankStatementRow, BookCorrection } = financialModels(tenantKey, fy);
   const raw = await LedgerEntry.find({
     tenantKey, financialYear: fy, partyGlobalId: customerGlobalId,
     accountCode: "SYS_SUNDRY_DEBTORS", status: "POSTED",
@@ -62,10 +63,7 @@ async function currentYearRows({ tenantKey, financialYear, customerGlobalId }) {
     const k = keyOf("SALES_CREDIT_NOTE", no); if (!no || seen.has(k)) continue; seen.add(k);
     fallback.push({ _id:`LEGACY-CN-${r._id}`, tenantKey, financialYear:fy, date:r.date, createdAt:r.createdAt, transactionType:"SALES_CREDIT_NOTE", transactionId:no, partyGlobalId:customerGlobalId, accountCode:"SYS_SUNDRY_DEBTORS", debit:0, credit:money(r.grandTotal), narration:clean(r.remarks||r.reason)||`Credit Note ${no}`, status:"POSTED", legacyFallback:true });
   }
-  return [...journalRows, ...fallback].sort((a,b) => {
-    const ad=new Date(a.date||a.createdAt||0).getTime(), bd=new Date(b.date||b.createdAt||0).getTime();
-    return ad===bd ? new Date(a.createdAt||0).getTime()-new Date(b.createdAt||0).getTime() : ad-bd;
-  });
+  return loadEffectiveLedgerRows({ BookCorrection, tenantKey, financialYear: fy, rows: [...journalRows, ...fallback] });
 }
 
 async function effectiveOpening({ tenantKey, financialYear, customer }) {

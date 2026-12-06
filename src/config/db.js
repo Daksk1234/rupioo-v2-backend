@@ -39,6 +39,41 @@ export async function connectDb() {
     console.warn("[DB migration] Global Transporter index repair warning:", error?.message || error);
   }
 
+  // Category masters now use their names; remove the obsolete category-code index
+  // before accepting writes. Existing category IDs and names are preserved.
+  const db = mongoose.connection.db;
+  if (await db.listCollections({name:"productcategories"},{nameOnly:true}).hasNext()) {
+    const collection=db.collection("productcategories");
+    for(const idx of await collection.indexes()){
+      const keys=Object.keys(idx.key||{});
+      if(keys.length===2&&idx.key.tenantKey===1&&idx.key.code===1 || keys.length===1&&idx.key.code===1){
+        try{await collection.dropIndex(idx.name);}catch(error){if(error.code!==27)throw error;}
+      }
+    }
+    // Preserve existing products that stored the old category/subcategory code.
+    const products=db.collection("products");
+    const categories=await collection.find({$or:[{code:{$exists:true}},{"subcategories.code":{$exists:true}}]}).toArray();
+    for(const category of categories){
+      const oldCode=String(category.code||"");
+      if(oldCode&&oldCode!==category.name){
+        const ambiguous=await collection.findOne({tenantKey:category.tenantKey,name:oldCode,_id:{$ne:category._id}});
+        if(!ambiguous)await products.updateMany({tenantKey:category.tenantKey,category:oldCode},{$set:{category:category.name}});
+      }
+      for(const sub of category.subcategories||[]){if(sub.code&&sub.code!==sub.name&&!(category.subcategories||[]).some(other=>other!==sub&&other.name===sub.code))await products.updateMany({tenantKey:category.tenantKey,category:category.name,subCategory:sub.code},{$set:{subCategory:sub.name}});}
+    }
+    await collection.updateMany({code:{$exists:true}},{$unset:{code:""}});
+    await collection.updateMany({"subcategories.code":{$exists:true}},{$unset:{"subcategories.$[].code":""}});
+    // Backfill unique keys for the canonical name; retain any duplicate legacy
+    // records by ID rather than deleting or merging their data automatically.
+    await collection.createIndex({tenantKey:1,nameKey:1},{unique:true,partialFilterExpression:{nameKey:{$type:"string"}},name:"category_name_key_unique"});
+    for await(const category of collection.find({nameKey:{$exists:false}}).sort({_id:1})){
+      const nameKey=String(category.name||"").trim().replace(/\s+/g," ").toLowerCase();if(!nameKey)continue;
+      try{await collection.updateOne({_id:category._id},{$set:{nameKey}});}catch(error){if(error.code!==11000)throw error;}
+    }
+  }
+  if(await db.listCollections({name:"genericrecords"},{nameOnly:true}).hasNext()){
+    await db.collection("genericrecords").updateMany({app:"dms",resource:"warehouses",$or:[{reference:{$exists:true}},{"data.warehouseCode":{$exists:true}},{"data.code":{$exists:true}},{"data.reference":{$exists:true}}]},{$unset:{reference:"","data.warehouseCode":"","data.code":"","data.reference":""}});
+  }
   return mongoose.connection;
 }
 

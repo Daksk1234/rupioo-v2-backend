@@ -45,7 +45,12 @@ export function readRows(buffer, options = {}) {
         const address=XLSX.utils.encode_cell({r:Number.isInteger(row.__rowNum__)?row.__rowNum__:index+1,c:col});
         const cell=first[address];
         if (cell?.t==="n" && typeof cell.z==="string" && XLSX.SSF.is_date(cell.z))
-          row[key]=XLSX.utils.format_cell(cell);
+          {
+          if(options.canonicalDates){
+            const parsed=XLSX.SSF.parse_date_code(cell.v,{date1904:Boolean(workbook.Workbook?.WBProps?.date1904)});
+            row[key]=parsed?`${String(parsed.y).padStart(4,'0')}-${String(parsed.m).padStart(2,'0')}-${String(parsed.d).padStart(2,'0')}`:XLSX.utils.format_cell(cell);
+          }else row[key]=XLSX.utils.format_cell(cell);
+        }
       });
     });
   }

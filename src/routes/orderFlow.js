@@ -1,4 +1,5 @@
 import express from "express";
+import { isAdminAuth } from "../utils/adminAccess.js";
 import { CustomerLink, Product, Transporter, User, GlobalTransporterStation, Pincode, GenericRecord } from "../models/index.js";
 import { requireAuth } from "../middleware/auth.js";
 import { financialModels, postBalancedEntries, reversePostedTransaction } from "../services/accountingService.js";
@@ -553,6 +554,7 @@ router.get("/orders", async (req, res) => {
     const { SalesOrder } = financialModels(req.auth.tenantKey, financialYear);
     const page = Math.max(1, num(req.query.page) || 1), limit = Math.min(200, Math.max(10, num(req.query.limit) || 50));
     const filter = { tenantKey: req.auth.tenantKey, financialYear };
+    if (/^\d{4}-\d{2}-\d{2}$/.test(req.query.fromDate||"") && /^\d{4}-\d{2}-\d{2}$/.test(req.query.toDate||"")) { filter.date = {$gte:new Date(req.query.fromDate+"T00:00:00.000Z"),$lte:new Date(req.query.toDate+"T23:59:59.999Z")}; }
     if (req.query.workflowStatus) filter.workflowStatus = upper(req.query.workflowStatus);
     if (req.query.salespersonId) filter.salespersonId = clean(req.query.salespersonId);
     if (req.query.customerGlobalId) filter.customerGlobalId = clean(req.query.customerGlobalId);
@@ -683,10 +685,12 @@ router.post("/orders/:id/release-to-warehouse", async (req, res) => {
 
 router.delete("/orders/:id", async (req, res) => {
   try {
+    if(!isAdminAuth(req.auth))return fail(res,"Administrator access required",403);
     const financialYear = await getFy(req);
     const models = financialModels(req.auth.tenantKey, financialYear);
     const order = await requireOrder(req, req.params.id, models);
     const terminal = upper(order.workflowStatus);
+    if(!["DRAFT","SUBMITTED","OTP_PENDING","ORDER_PLACED","CREDIT_HOLD","VERIFIED","STOCK_RESERVED","CANCELLED","REJECTED"].includes(terminal) || await models.WarehouseTransfer.exists({tenantKey:req.auth.tenantKey,financialYear,orderId:String(order._id)}))return fail(res,"Cancel and reconcile warehouse movements before deleting this order",409);
     if (["DELIVERED", "CLOSED"].includes(terminal)) return fail(res, "A delivered/completed order cannot be deleted", 409);
     if (order.invoice?.invoiceId || (order.invoices || []).some((x) => x?.invoiceId)) return fail(res, "This order already has a posted invoice. Cancel/reverse the invoice instead of deleting the order.", 409);
     const orderId = String(order._id);
@@ -748,6 +752,7 @@ router.get("/orders/:id/invoice-draft", async (req, res) => {
       customerGlobalId: order.customerGlobalId, customerName: order.customerNameSnapshot,
       warehouseId: clean(order.mainWarehouseId||order.warehouseId), warehouseName: clean(order.warehouseNameSnapshot),
       packageCount: num(order.packing?.packageCount), actualWeight: num(order.packing?.actualWeight),
+      chargeOptions: order.chargeOptions, adjustments: order.adjustments, transportAssignment: order.transportAssignment, arn: order.arn, remarks: order.remarks,
       items,
     });
   } catch (error) { return fail(res, error.message, error.statusCode || 500); }

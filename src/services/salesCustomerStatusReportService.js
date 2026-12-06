@@ -1,5 +1,7 @@
+import { loadEffectiveLedgerRows } from "./effectiveLedgerRows.js";
+import { invoiceQueueFilter } from "./orderInvoiceVisibility.js";
 import { financialModels } from "./accountingService.js";
-import { CompanyLedger, CompanyProfile, CustomerLink, User } from "../models/index.js";
+import { CompanyLedger, CompanyProfile, CustomerLink, User, Territory } from "../models/index.js";
 
 const DAY = 24 * 60 * 60 * 1000;
 const CACHE_TTL_MS = 15 * 1000;
@@ -185,7 +187,7 @@ async function masterContext(tenantKey, now = new Date()) {
   const financialYear = currentFy(now);
   const [allCustomers, customerLedgers, users, company] = await Promise.all([
     CustomerLink.find({ tenantKey })
-      .select("globalCustomerId localName displayIdentifier registrationType partyType paymentType creditDays creditLimit approvedTerms accountingProfile salespersonId contacts addresses companyContactNumber ownerMobile ownerDistrict")
+      .select("globalCustomerId localName displayIdentifier registrationType partyType paymentType creditDays creditLimit approvedTerms accountingProfile salespersonId contacts addresses companyContactNumber ownerMobile ownerDistrict territoryId status")
       .sort({ localName: 1, displayIdentifier: 1 })
       .lean(),
     CompanyLedger.find({
@@ -225,8 +227,8 @@ async function masterContext(tenantKey, now = new Date()) {
 }
 
 async function debtorLedgerRowsForYear({ tenantKey, financialYear, customerIds, throughExclusive }) {
-  const { LedgerEntry } = financialModels(tenantKey, financialYear);
-  return LedgerEntry.find({
+  const { LedgerEntry, BookCorrection } = financialModels(tenantKey, financialYear);
+  const raw = await LedgerEntry.find({
     tenantKey,
     financialYear,
     status: "POSTED",
@@ -234,9 +236,10 @@ async function debtorLedgerRowsForYear({ tenantKey, financialYear, customerIds, 
     partyGlobalId: { $in: customerIds },
     ...(throughExclusive ? { date: { $lt: throughExclusive } } : {}),
   })
-    .select("partyGlobalId date debit credit createdAt")
+    .select("partyGlobalId accountCode transactionType transactionId ledgerId date debit credit createdAt")
     .sort({ date: 1, createdAt: 1 })
     .lean();
+  return loadEffectiveLedgerRows({BookCorrection,tenantKey,financialYear,rows:raw});
 }
 
 function metaFromRows(rows) {
@@ -299,7 +302,9 @@ async function buildLockBase(tenantKey) {
     const yearStart = fyStart(block.financialYear);
     for (const event of block.rows) {
       const holder = states.get(clean(event.partyGlobalId));
-      if (!holder || yearStart < holder.effectiveStart) continue;
+      if (!holder) continue;
+      if (["RECEIPT", "BANK_STATEMENT_RECEIPT"].includes(upper(event.transactionType)) && Number(event.credit || 0)>0 && (!holder.lastPaymentDate || new Date(event.date)>new Date(holder.lastPaymentDate))) holder.lastPaymentDate=event.date;
+      if (yearStart < holder.effectiveStart) continue;
       if (Number(event.debit || 0) > 0) applyDebit(holder.ledger, event.debit, event.date || event.createdAt);
       if (Number(event.credit || 0) > 0) applyCredit(holder.ledger, event.credit);
     }
@@ -320,7 +325,7 @@ async function buildLockBase(tenantKey) {
     const creditPeriod = Math.max(0, Number(customer?.approvedTerms?.creditDays ?? customer?.creditDays ?? 0));
     const periodBreached = signedBalance > 0.005 && dueDays > creditPeriod;
     const limitBreached = signedBalance > 0.005 && creditLimit > 0 && signedBalance > creditLimit;
-    const locked = signedBalance > 0.005 && (periodBreached || limitBreached);
+    const locked = upper(customer.status) === "BLOCKED" || (signedBalance > 0.005 && (periodBreached || limitBreached));
     const salespersonId = upper(customer?.localName) === "CASH" ? "" : clean(customer?.salespersonId);
 
     rows.push({
@@ -328,7 +333,7 @@ async function buildLockBase(tenantKey) {
       partyName: clean(customer?.localName || customer?.displayIdentifier || partyId) || "PARTY",
       gstin: gstinOf(customer),
       registrationType: registrationType(customer),
-      paymentType: upper(customer?.paymentType) || "CASH",
+      paymentType: upper(customer?.approvedTerms?.paymentType || customer?.paymentType) || "CASH",
       salespersonId,
       salespersonName: salespersonId ? (context.userMap.get(salespersonId) || "UNASSIGNED") : "UNASSIGNED",
       district: customerDistrict(customer),
@@ -341,6 +346,10 @@ async function buildLockBase(tenantKey) {
       balance,
       balanceType,
       oldestUnpaidDate: oldestDebit,
+      lastPaymentDate: holder.lastPaymentDate || null,
+      mobile: customerMobile(customer),
+      territoryId: clean(customer.territoryId),
+      partyType: upper(customer.partyType),
       limitBreached,
       periodBreached,
     });
@@ -399,6 +408,8 @@ async function salesHistoryAggregate({ tenantKey, financialYear, throughExclusiv
         tenantKey,
         financialYear,
         status: { $in: ["POSTED", "COMPLETED"] },
+        invoiceType: { $ne: "PERFORMA" },
+        ...invoiceQueueFilter("FINAL"),
         customerGlobalId: { $nin: [null, ""] },
         date: { $lt: throughExclusive },
       },
@@ -521,4 +532,19 @@ export async function buildDeadPartyReport({ tenantKey, refresh = false, ...filt
       last3MonthSales: money(filtered.reduce((sum, row) => sum + Number(row.last3MonthSales || 0), 0)),
     },
   };
+}
+
+// Current customer snapshot: preserve existing lock and three-month inactivity rules.
+export async function buildCombinedPartyReport({tenantKey}) {
+  const [lock, dead, context, territories] = await Promise.all([
+    buildLockPartyReport({tenantKey,refresh:true}),buildDeadPartyReport({tenantKey,refresh:true}),
+    masterContext(tenantKey),Territory.find({tenantKey}).select('_id name').lean(),
+  ]);
+  const deadMap=new Map(dead.rows.map(r=>[r.partyId,r]));
+  const territoryMap=new Map(territories.map(t=>[String(t._id),t.name]));
+  const pending=new Map();
+  const now=new Date();
+  const blocks=await Promise.all(context.availableYears.filter(y=>fyStart(y)<=fyStart(context.financialYear)).map(financialYear=>financialModels(tenantKey,financialYear).SalesOrder.find({tenantKey,financialYear,date:{$lte:now},status:{$nin:['DRAFT','CANCELLED','REJECTED']},workflowStatus:{$nin:['DELIVERED','HANDED_TO_TRANSPORTER','CLOSED','COMPLETED','CANCELLED','REJECTED']}}).select('customerGlobalId grandTotal').lean()));
+  for(const orders of blocks)for(const order of orders){const key=clean(order.customerGlobalId);pending.set(key,money((pending.get(key)||0)+Number(order.grandTotal||0)));}
+  return lock.rows.map(r=>({...r,id:r.partyId,partyKey:r.partyId,personKey:r.salespersonId||'UNASSIGNED',personName:r.salespersonName,territory:territoryMap.get(r.territoryId)||r.district,pendingOrderAmount:pending.get(r.partyId)||0,currentBalance:r.balanceType==='CR'?-r.balance:r.balance,status:r.status==='LOCKED'?'LOCK':deadMap.get(r.partyId)?.status==='DEAD'?'DEAD':'RUNNING',lastPaymentDate:r.lastPaymentDate?new Date(r.lastPaymentDate).toISOString().slice(0,10):''})).sort((a,b)=>a.partyName.localeCompare(b.partyName));
 }

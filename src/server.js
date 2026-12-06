@@ -13,6 +13,8 @@ import { invalidateFinancialYearDiscovery } from "./services/financialYearDiscov
 import { optionalAuth } from "./middleware/auth.js";
 import { companyPermissionGuard } from "./middleware/companyPermissionGuard.js";
 import authRoutes from "./routes/auth.js";
+import challanRoutes from "./routes/challans.js";
+import performaAccessRoutes from "./routes/performaAccess.js";
 import masterRoutes from "./routes/master.js";
 import customerRoutes from "./routes/customers.js";
 import productRoutes from "./routes/products.js";
@@ -104,6 +106,10 @@ app.get("/api/health", (_req, res) =>
 );
 app.use("/api/discount-payments",createDiscountPaymentRouter());
 app.use("/api/auth", authRoutes);
+app.use("/api/challan-access", performaAccessRoutes);
+// Legacy reset URLs continue to work with the same protected credentials.
+app.use("/api/performa-access", performaAccessRoutes);
+app.use("/api/challans", challanRoutes);
 app.use("/api/registration", registrationRoutes);
 app.use("/api/profile", optionalAuth, profileRoutes);
 // Smart Mail owns its own signed-session/database guard. Mount both aliases so

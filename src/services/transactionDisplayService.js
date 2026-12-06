@@ -1,4 +1,4 @@
-import { CustomerLink, GlobalCustomer, User } from "../models/index.js";
+import { CustomerLink, GlobalCustomer, User, Transporter } from "../models/index.js";
 
 const clean = (v) => String(v ?? "").trim();
 const isObjectIdText = (v) => /^[a-fA-F0-9]{24}$/.test(clean(v));
@@ -57,6 +57,15 @@ async function loadPartyDirectory(tenantKey, refs = []) {
     for (const alias of candidateRefs) result.set(alias, info);
     if (canonicalId) result.set(canonicalId, info);
   }
+  const userRefs=requested.filter(ref=>/^USER:[a-f0-9]{24}$/i.test(ref));
+  const transporterRefs=requested.filter(ref=>/^TRANSPORTER:[a-f0-9]{24}$/i.test(ref));
+  const [users,transporters]=await Promise.all([
+    userRefs.length?User.find({tenantKey,_id:{$in:userRefs.map(ref=>ref.slice(5))}}).select('name').lean():[],
+    transporterRefs.length?Transporter.find({tenantKey,_id:{$in:transporterRefs.map(ref=>ref.slice(12))}}).select('name').lean():[],
+  ]);
+  for(const user of users){const canonicalId=`USER:${user._id}`;result.set(canonicalId,{name:user.name,canonicalId});}
+  for(const t of transporters){const canonicalId=`TRANSPORTER:${t._id}`;result.set(canonicalId,{name:t.name,canonicalId});}
+  if(requested.includes('CASH:COMPANY'))result.set('CASH:COMPANY',{name:'CASH',canonicalId:'CASH:COMPANY'});
   return result;
 }
 

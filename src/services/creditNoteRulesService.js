@@ -52,6 +52,9 @@ export async function validateCreditNoteAgainstInvoice({ models, tenantKey, fina
     }
     return { invoice: null, remainingAmount: null };
   }
+  if (upper(invoice.invoiceType) === "PERFORMA") {
+    throw Object.assign(new Error("Credit Notes require an actual Sales Invoice"), { statusCode: 409 });
+  }
   if (["DELETED", "CANCELLED"].includes(upper(invoice.status))) {
     throw Object.assign(new Error("Credit Note cannot be issued against a deleted/cancelled Sales Invoice"), { statusCode: 409 });
   }
@@ -100,7 +103,7 @@ export async function validateCreditNoteAgainstInvoice({ models, tenantKey, fina
 
 export async function syncSalesInvoiceCreditState({ models, tenantKey, financialYear, invoiceId }) {
   if (!invoiceId) return null;
-  const invoice = await models.SalesInvoice.findOne({ _id: invoiceId, tenantKey, financialYear });
+  const invoice = await models.SalesInvoice.findOne({ _id: invoiceId, tenantKey, financialYear, invoiceType: { $ne: "PERFORMA" } });
   if (!invoice) return null;
   const usage = await creditNoteUsage({ models, tenantKey, financialYear, invoiceId: String(invoice._id), statuses: ["ISSUED"] });
   const creditedAmount = round2(Math.min(Math.max(0, num(invoice.grandTotal)), usage.issuedAmount));

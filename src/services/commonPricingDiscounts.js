@@ -19,10 +19,10 @@ export async function commonPricingContext(tenantKey,{grades,rules,company,defau
     // A historical product's automatic/combined allowance is not an explicit
     // company-wide choice. Other begins at zero until the shared field is saved.
     seed.otherPct=0;
-    if(Math.max(0,...(seed.quantitySlabs||[]).map(s=>Number(s.discountPct)||0))<Math.max(0,...required.quantitySlabs.map(s=>Number(s.discountPct)||0)))seed.quantitySlabs=required.quantitySlabs;
+    if(!(seed.quantitySlabs||[]).length)seed.quantitySlabs=required.quantitySlabs;
   }
   const reserves=regularPriceReserves(seed);
-  return {configured:Boolean(saved?.reserves),version:Number(saved?.version)||0,reserves,
+  return {configured:Boolean(saved?.reserves),version:Number(saved?.version)||0,reserves,quantitySlabMetric:"AMOUNT",
     gradeDiscount:{code:grade?.code||"",percent:Number(grade?.discountPct)||0},highestGradeCode:grade?.code||"",updatedAt:saved?.updatedAt||null};
 }
 
@@ -37,7 +37,7 @@ export function commonProductPrice(product,context,{landedCost,defaultSalePrice,
   const mode=!anchorBasic&&prior.calculationMethod===PRICING_CALCULATION_METHOD&&(prior.commonDiscountVersion===context.version||!context.configured)?prior.mode||"SALE_TO_MRP":"SALE_TO_MRP";
   const gradePct=Number(context.gradeDiscount?.percent??context.reserves.gradePct)||0;
   const regular=regularPriceReserves(context.reserves);
-  const settings={...prior,enabled:true,pricingStyle:PROTECTED_PRICING_STYLE,calculationMethod:PRICING_CALCULATION_METHOD,commonDiscounts:true,commonDiscountVersion:context.version,discountReserves:regular,gradeDiscountPct:gradePct,targetGradeCode:context.highestGradeCode,landedCostSnapshot:cost,landedCostSource:cost>0?"PRODUCT":"BASIC_ESTIMATE",minimumProfitPct:Math.max(3,Number(original.minimumProfitPct)||3),mode};
+  const settings={...prior,enabled:true,pricingStyle:PROTECTED_PRICING_STYLE,calculationMethod:PRICING_CALCULATION_METHOD,commonDiscounts:true,commonDiscountVersion:context.version,quantitySlabMetric:context.quantitySlabMetric,discountReserves:regular,gradeDiscountPct:gradePct,targetGradeCode:context.highestGradeCode,landedCostSnapshot:cost,landedCostSource:cost>0?"PRODUCT":"BASIC_ESTIMATE",minimumProfitPct:Math.max(3,Number(original.minimumProfitPct)||3),mode};
   try{
     const price=calculateProtectedPrice({mode,salePrice:prior.enabled||original.priceListSettings?.enabled?basic:Math.max(Number(basic)||0,minimum),mrp:prior.mrp??original.mrp,landedCost:cost,gstRate:original.gstRate||0,reserves:regular,gradePct,minimumProfitPct:settings.minimumProfitPct});
     return {...original,mrp:price.mrp,salePrice:price.salePrice,priceListSettings:{...settings,landedCostSnapshot:price.landedCost,landedCostSource:price.landedCostSource,salePrice:price.salePrice,minimumSalePrice:price.salePrice,mrp:price.mrp,commonPricingError:undefined},commonPrice:price};

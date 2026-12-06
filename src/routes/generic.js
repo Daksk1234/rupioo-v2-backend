@@ -5,7 +5,7 @@ import { GenericRecord } from "../models/index.js";
 import { requireAuth } from "../middleware/auth.js";
 import { ok, fail, pageMeta } from "../utils/http.js";
 import { makeId } from "../utils/ids.js";
-import { readRows, genericRowFromSpreadsheet, cleanText } from "../utils/bulkSpreadsheet.js";
+import { readRows, genericRowFromSpreadsheet, cleanText, escapeRegex } from "../utils/bulkSpreadsheet.js";
 import { warehouseReferenceDetails } from "../services/referenceIntegrityService.js";
 
 const router = express.Router();
@@ -17,7 +17,7 @@ router.use("/:module", (req, res, next) => {
 
 // Verification records can only be changed through the audited workflow routes.
 router.use('/:module/:resource',(req,res,next)=>{
-  if(['invoice-discount-payments','invoice-promotion-rewards'].includes(req.params.resource))return fail(res,'Use the invoice discount payment workflow',403);
+  if(['invoice-discount-payments','invoice-promotion-rewards','yearly-product-rewards'].includes(req.params.resource))return fail(res,'Use the invoice discount payment workflow',403);
   next();
 });
 
@@ -44,27 +44,30 @@ function normalizedPayload(body = {}) {
 }
 
 const warehouseRoute = (req) => req.params.module === "dms" && req.params.resource === "warehouses";
-const isMain = (v) => v === true || String(v || "").toUpperCase() === "YES" || String(v || "").toLowerCase() === "true";
+const isMain = (v) => v === true || ["YES","TRUE","1"].includes(String(v || "").trim().toUpperCase());
 const managerAllowed = (req) => ["MASTER","SUPERADMIN"].includes(String(req.auth?.role || "").toUpperCase());
 const publicWarehouse = (row) => {
   const obj = row?.toObject ? row.toObject() : { ...row };
   obj.data = { ...(obj.data || {}) };
+  delete obj.reference;
+  delete obj.data.reference; delete obj.data.warehouseCode; delete obj.data.code;
   delete obj.data.passwordHash;
   delete obj.data.loginPassword;
   delete obj.data.password;
   return obj;
 };
-async function validateWarehouseWrite(req, payload, existing = null) {
+async function validateWarehouseWrite(req, payload, existing = null, importing = false) {
   if (!warehouseRoute(req)) return;
   if (!managerAllowed(req)) throw Object.assign(new Error("Only Superadmin can manage warehouse credentials and the Main Warehouse"),{statusCode:403});
   const data = payload.data || {};
-  const wantMain = isMain(data.isMainWarehouse);
+  delete payload.reference;delete data.reference;delete data.warehouseCode;delete data.code;
+  let wantMain = isMain(data.isMainWarehouse);
   const wasMain = existing && isMain(existing.data?.isMainWarehouse);
   if (existing && wasMain && !wantMain) throw Object.assign(new Error("The permanent Main Warehouse cannot be unset"),{statusCode:409});
   if (existing && wasMain && String(payload.status || existing.status).toUpperCase() !== "ACTIVE") throw Object.assign(new Error("The permanent Main Warehouse cannot be deactivated"),{statusCode:409});
   if (wantMain && !wasMain) {
     const other = await GenericRecord.findOne({tenantKey:req.auth.tenantKey,app:"dms",resource:"warehouses","data.isMainWarehouse":true,_id:{$ne:existing?._id || null}}).lean();
-    if (other) throw Object.assign(new Error(`Main Warehouse is permanently set to ${other.title}. It cannot be changed.`),{statusCode:409});
+    if (other){if(importing)wantMain=false;else throw Object.assign(new Error(`Main Warehouse is permanently set to ${other.title}. It cannot be changed.`),{statusCode:409});}
   }
   const pass = String(data.loginPassword || data.password || "");
   delete data.loginPassword; delete data.password;
@@ -73,11 +76,11 @@ async function validateWarehouseWrite(req, payload, existing = null) {
     if (pass.length < 8) throw Object.assign(new Error("Warehouse password must be at least 8 characters"),{statusCode:400});
     data.passwordHash = await bcrypt.hash(pass,12);
   } else if (existing?.data?.passwordHash) data.passwordHash = existing.data.passwordHash;
-  data.loginEmail = String(data.loginEmail || data.contactEmail || existing?.data?.loginEmail || "").trim().toLowerCase();
-  if (!data.loginEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(data.loginEmail)) throw Object.assign(new Error("A valid warehouse app login email is required"),{statusCode:400});
-  if (!data.passwordHash) throw Object.assign(new Error("Set an app login password for the warehouse"),{statusCode:400});
+  data.loginEmail = String(data.loginEmail || ((!importing||pass)?data.contactEmail:"") || existing?.data?.loginEmail || "").trim().toLowerCase();
+  if ((data.loginEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(data.loginEmail)) || (!importing&&!data.loginEmail) || (pass&&!data.loginEmail)) throw Object.assign(new Error("A valid warehouse app login email is required"),{statusCode:400});
+  if (!importing&&!data.passwordHash) throw Object.assign(new Error("Set an app login password for the warehouse"),{statusCode:400});
   if (wantMain) data.isMainWarehouse = true; else data.isMainWarehouse = false;
-  const duplicate = await GenericRecord.findOne({app:"dms",resource:"warehouses","data.loginEmail":data.loginEmail,_id:{$ne:existing?._id || null}}).lean();
+  const duplicate = data.loginEmail?await GenericRecord.findOne({app:"dms",resource:"warehouses","data.loginEmail":data.loginEmail,_id:{$ne:existing?._id || null}}).lean():null;
   if (duplicate) throw Object.assign(new Error("Warehouse app login email must be unique across all companies"),{statusCode:409});
 }
 
@@ -140,7 +143,7 @@ router.post("/:module/:resource", async (req, res) => {
     tenantKey: req.auth.tenantKey,
     app: req.params.module,
     resource: req.params.resource,
-    reference: p.reference || makeId(req.params.resource.slice(0, 5).toUpperCase()),
+    ...(warehouseRoute(req)?{}:{reference:p.reference||makeId(req.params.resource.slice(0,5).toUpperCase())}),
     title,
     status: p.status || "ACTIVE",
     date: p.date || undefined,
@@ -158,11 +161,31 @@ router.post("/:module/:resource", async (req, res) => {
 
 // Generic spreadsheet import for all normal MASTER / DMS / HR / Production lists.
 router.post("/:module/:resource/bulk-upload", upload.single("file"), async (req, res) => {
-  if (warehouseRoute(req)) return fail(res,"Create warehouses using the secured form; bulk imports cannot set credentials or main status",403);
+  if (warehouseRoute(req)&&!managerAllowed(req))return fail(res,"Only Superadmin can import warehouses",403);
   if (!req.file?.buffer) return fail(res, "Excel/CSV file is required", 400);
   let rows;
   try { rows = readRows(req.file.buffer); } catch { return fail(res, "Unable to read Excel/CSV file", 400); }
   if (!rows.length) return fail(res, "Uploaded file has no rows", 400);
+
+  if(warehouseRoute(req)){
+    const fields=[{key:"title",label:"Warehouse Name",aliases:["name"]},{key:"address",label:"Address"},{key:"pincode",label:"Pincode"},{key:"manager",label:"Manager"},{key:"mobile",label:"Warehouse Mobile"},{key:"contactEmail",label:"Warehouse Contact Email"},{key:"loginEmail",label:"App Login Email"},{key:"loginPassword",label:"App Login / Reset Password",aliases:["password"]},{key:"isMainWarehouse",label:"Permanent Main Warehouse",aliases:["Main Warehouse","Is Main Warehouse"]},{key:"status",label:"Status"}];
+    let inserted=0,duplicates=0,demoted=0;const errors=[];
+    for(let i=0;i<rows.length;i++){
+      const value=genericRowFromSpreadsheet(rows[i],fields);const title=cleanText(value.title);
+      if(!title){errors.push({row:i+2,error:"Warehouse Name is required"});continue;}
+      try{
+        const existing=await GenericRecord.exists({...baseFilter(req),title:new RegExp(`^${escapeRegex(title)}$`,"i")});if(existing){duplicates++;continue;}
+        const p=normalizedPayload({...value,title,status:String(value.status||"ACTIVE").toUpperCase()});
+        if(!["ACTIVE","INACTIVE"].includes(p.status))throw new Error("Invalid warehouse status");
+        const requestedMain=isMain(p.data.isMainWarehouse);if(p.status!=="ACTIVE")p.data.isMainWarehouse=false;
+        await validateWarehouseWrite(req,p,null,true);
+        const record={...baseFilter(req),title,status:p.status,data:p.data,createdBy:req.auth.sub,updatedBy:req.auth.sub};
+        try{await GenericRecord.create(record);}catch(error){if(error.code!==11000||!record.data.isMainWarehouse)throw error;const existingMain=await GenericRecord.exists({...baseFilter(req),"data.isMainWarehouse":true});if(!existingMain)throw error;record.data.isMainWarehouse=false;await GenericRecord.create(record);}
+        if(requestedMain&&!record.data.isMainWarehouse)demoted++;inserted++;
+      }catch(error){errors.push({row:i+2,error:error.message});}
+    }
+    return ok(res,{received:rows.length,valid:inserted+duplicates,inserted,duplicates,demoted,invalid:errors.length,errors},"Warehouse bulk upload completed");
+  }
 
   let schema = [];
   try { schema = JSON.parse(req.body.schema || "[]"); } catch { return fail(res, "Invalid upload schema", 400); }
@@ -230,7 +253,7 @@ router.post("/:module/:resource/bulk-edit", async (req, res) => {
 });
 
 router.post("/:module/:resource/bulk-delete", async (req, res) => {
-  if (warehouseRoute(req)) return fail(res,"Warehouse changes must use the verified Warehouse form (main warehouse / credentials are protected)",403);
+  if (warehouseRoute(req)&&!managerAllowed(req))return fail(res,"Only Superadmin can delete warehouses",403);
   const filter = selectionFilter(req, req.body.selection);
   if (!filter) return fail(res, "Select at least one record or choose all filtered records", 400);
   if (req.params.module === "dms" && req.params.resource === "warehouses") {
@@ -252,6 +275,7 @@ router.put("/:module/:resource/:id", async (req, res) => {
   try { await validateWarehouseWrite(req,p,item); } catch (e) { return fail(res,e.message,e.statusCode||500); }
   const allowed = ["reference", "title", "status", "date", "amount", "quantity", "assignedTo", "notes", "tags", "data"];
   for (const k of allowed) if (p[k] !== undefined) item[k] = p[k];
+  if(warehouseRoute(req))item.reference=undefined;
   item.updatedBy = req.auth.sub;
   await item.save();
   ok(res, warehouseRoute(req) ? publicWarehouse(item) : item, "Record updated");

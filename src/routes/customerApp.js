@@ -1,3 +1,4 @@
+import { chooseOrderNumber } from "../services/salesOrderNumberService.js";
 import {PriceDiscountRule} from "../models/index.js";
 import {mobileCompanyTargets} from '../services/companyTargetService.js';
 import {applyVariableDiscountsToOrder} from "../services/variableDiscountService.js";
@@ -998,7 +999,7 @@ router.post("/orders", async (req, res) => {
     ]);
     const ledger = ledgerAgg[0] || {}; const opening = ctx.link.accountingProfile?.financialYear === financialYear ? (upper(ctx.link.accountingProfile?.openingBalanceType) === "CR" ? -num(ctx.link.accountingProfile?.openingBalance) : num(ctx.link.accountingProfile?.openingBalance)) : 0;
     const receivableBeforeOrder = money(opening + num(ledger.debit) - num(ledger.credit)); const pendingOrderExposure = money(pendingAgg[0]?.total); const creditLimit = money(ctx.link.creditLimit || ctx.link.approvedTerms?.creditLimit); const projectedExposure = money(Math.max(0, receivableBeforeOrder) + pendingOrderExposure + grandTotal); const exceededBy = creditLimit > 0 ? money(Math.max(0, projectedExposure - creditLimit)) : 0; const creditHold = creditLimit > 0 && exceededBy > 0;
-    let orderNo = makeId("SO"); while (await SalesOrder.exists({ tenantKey: ctx.tenantKey, financialYear, orderNo })) orderNo = makeId("SO");
+    const orderNo = await chooseOrderNumber({tenantKey:ctx.tenantKey,financialYear,SalesOrder});
 
     // Reserve Available-to-Promise stock atomically BEFORE saving the order.
     // Two customers pressing Create Order at the same moment cannot both consume

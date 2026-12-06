@@ -1,3 +1,4 @@
+import { invoiceQueueFilter } from "./orderInvoiceVisibility.js";
 import { CompanyProfile, GenericRecord, Product } from "../models/index.js";
 import { financialModels } from "./accountingService.js";
 import { normalizeFinancialYear } from "../utils/financialYear.js";
@@ -85,6 +86,7 @@ function emptyMovement() {
     lastPurchaseRate: 0,
     lastPurchaseDate: null,
     outwardQty: 0,
+    challanOutwardQty: 0,
     outwardValue: 0,
     lastSaleQty: 0,
     lastSaleRate: 0,
@@ -115,6 +117,10 @@ function mergeMovement(target, rows, type) {
       row.lastSaleQty = R(raw.lastQty);
       row.lastSaleRate = R(raw.lastRate);
       row.lastSaleDate = raw.lastDate || null;
+    } else if (type === "CHALLAN") {
+      row.challanOutwardQty = R(raw.qty);
+      row.outwardQty = R(row.outwardQty + N(raw.qty));
+      row.outwardValue = R(row.outwardValue + N(raw.value));
     } else if (type === "PENDING") {
       row.pendingQty = R(raw.qty);
       row.pendingValue = R(raw.value);
@@ -150,7 +156,7 @@ async function aggregatePurchase(models, tenantKey, financialYear, productIds) {
 async function aggregateSales(models, tenantKey, financialYear, productIds) {
   if (!productIds.length) return [];
   return models.SalesInvoice.aggregate([
-    { $match: { tenantKey, financialYear, status: { $nin: INVALID_INVOICE_STATUSES } } },
+    { $match: { tenantKey, financialYear, invoiceType: { $ne: "PERFORMA" }, status: { $nin: INVALID_INVOICE_STATUSES }, $and: [invoiceQueueFilter("FINAL")] } },
     { $unwind: "$items" },
     { $addFields: {
       _pid: { $toString: "$items.productId" },
@@ -171,81 +177,39 @@ async function aggregateSales(models, tenantKey, financialYear, productIds) {
   ]).allowDiskUse(true);
 }
 
+async function aggregateChallans(models, tenantKey, financialYear, productIds) {
+  if (!productIds.length) return [];
+  return models.Challan.aggregate([
+    { $match: { tenantKey, financialYear, status: "POSTED" } },
+    { $unwind: "$items" },
+    { $match: { "items.productId": { $in: productIds } } },
+    { $group: { _id: "$items.productId", qty: { $sum: "$items.qty" }, value: { $sum: "$items.basicTotal" } } },
+  ]).allowDiskUse(true);
+}
+
 async function aggregatePending(models, tenantKey, financialYear, productIds) {
   if (!productIds.length) return [];
-  return models.SalesOrder.aggregate([
-    {
-      $match: {
-        tenantKey,
-        financialYear,
-        status: { $nin: INVALID_ORDER_STATUSES },
-        workflowStatus: { $nin: COMPLETED_ORDER_WORKFLOWS },
-      },
-    },
+  return models.SalesInvoice.aggregate([
+    { $match: { tenantKey, financialYear, invoiceType: { $ne: "PERFORMA" }, status: { $nin: INVALID_INVOICE_STATUSES }, $and: [invoiceQueueFilter("ORDER")] } },
     { $unwind: "$items" },
-    {
-      $addFields: {
-        _pid: { $toString: "$items.productId" },
-        _rawPending: {
-          $cond: [
-            { $eq: [{ $toUpper: { $ifNull: ["$reservation.status", ""] } }, "RELEASED"] },
-            0,
-            {
-              $cond: [
-                { $gt: [{ $ifNull: ["$items.reservedQty", 0] }, 0] },
-                { $ifNull: ["$items.reservedQty", 0] },
-                {
-                  $let: {
-                    vars: {
-                      remaining: {
-                        $subtract: [
-                          { $ifNull: ["$items.qty", 0] },
-                          {
-                            $add: [
-                              { $ifNull: ["$items.invoicedQty", 0] },
-                              { $ifNull: ["$items.cancelledQty", 0] },
-                              { $ifNull: ["$items.returnedQty", 0] },
-                            ],
-                          },
-                        ],
-                      },
-                    },
-                    in: { $cond: [{ $gt: ["$$remaining", 0] }, "$$remaining", 0] },
-                  },
-                },
-              ],
-            },
-          ],
-        },
-        _rate: {
-          $ifNull: [
-            "$items.rate",
-            {
-              $cond: [
-                { $gt: [{ $ifNull: ["$items.qty", 0] }, 0] },
-                { $divide: [{ $ifNull: ["$items.taxable", 0] }, "$items.qty"] },
-                0,
-              ],
-            },
-          ],
-        },
-      },
-    },
-    { $match: { _pid: { $in: productIds }, _rawPending: { $gt: 0 } } },
-    { $group: { _id: "$_pid", qty: { $sum: "$_rawPending" }, value: { $sum: { $multiply: ["$_rawPending", "$_rate"] } } } },
+    { $addFields: { _pid: { $toString: "$items.productId" }, _qty: { $ifNull: ["$items.qty", 0] }, _value: { $ifNull: ["$items.taxable", { $multiply: [{ $ifNull: ["$items.qty", 0] }, { $ifNull: ["$items.effectiveRate", { $ifNull: ["$items.rate", 0] }] }] }] } } },
+    { $match: { _pid: { $in: productIds } } },
+    { $group: { _id: "$_pid", qty: { $sum: "$_qty" }, value: { $sum: "$_value" } } },
   ]).allowDiskUse(true);
 }
 
 async function readFyMovement({ tenantKey, financialYear, productIds, includePurchase = true, includeSales = true, includePending = true }) {
   const models = financialModels(tenantKey, financialYear);
-  const [purchases, sales, pending] = await Promise.all([
+  const [purchases, sales, pending, challans] = await Promise.all([
     includePurchase ? aggregatePurchase(models, tenantKey, financialYear, productIds) : Promise.resolve([]),
     includeSales ? aggregateSales(models, tenantKey, financialYear, productIds) : Promise.resolve([]),
     includePending ? aggregatePending(models, tenantKey, financialYear, productIds) : Promise.resolve([]),
+    includeSales ? aggregateChallans(models, tenantKey, financialYear, productIds) : Promise.resolve([]),
   ]);
   const movement = new Map();
   mergeMovement(movement, purchases, "PURCHASE");
   mergeMovement(movement, sales, "SALE");
+  mergeMovement(movement, challans, "CHALLAN");
   mergeMovement(movement, pending, "PENDING");
   return movement;
 }
@@ -314,6 +278,7 @@ function totalRows(rows = []) {
     pendingQty: sum("pendingQty"),
     pendingTotal: sum("pendingTotal"),
     outwardQty: sum("outwardQty"),
+    challanOutwardQty: sum("challanOutwardQty"),
     outwardTotal: sum("outwardTotal"),
     closingQty: sum("closingQty"),
     closingTotal: sum("closingTotal"),
@@ -452,6 +417,7 @@ export async function buildStockAnalysisReport({
       lastSaleRate: R(move.lastSaleRate),
       lastSaleDate: move.lastSaleDate,
       outwardQty,
+      challanOutwardQty: R(move.challanOutwardQty),
       outwardRate,
       outwardTotal,
 
@@ -480,7 +446,7 @@ export async function buildStockAnalysisReport({
       })),
       financialYears: configured,
     },
-    formula: "CLOSING = OPENING + INWARD - PENDING - OUTWARD",
+    formula: "CLOSING = OPENING + INWARD - PENDING - OUTWARD (SALES + POSTED STOCK CHALLANS)",
   };
 }
 
@@ -516,7 +482,7 @@ async function aggregateLastPurchaseDetails(models, tenantKey, financialYear, pr
 async function aggregateLastSaleDetails(models, tenantKey, financialYear, productIds) {
   if (!productIds.length) return [];
   return models.SalesInvoice.aggregate([
-    { $match: { tenantKey, financialYear, status: { $nin: INVALID_INVOICE_STATUSES } } },
+    { $match: { tenantKey, financialYear, invoiceType: { $ne: "PERFORMA" }, status: { $nin: INVALID_INVOICE_STATUSES }, $and: [invoiceQueueFilter("FINAL")] } },
     { $unwind: "$items" },
     { $addFields: { _pid: { $toString: "$items.productId" } } },
     { $match: { _pid: { $in: productIds } } },

@@ -3,7 +3,7 @@ import { cashBulkMode, cashBulkAmount } from './cashBulkPartyMatcher.js';
 /* Cashbook statement import: business display convention OUT=Debit, IN=Credit.
  * Auto-detection is rule based, not an unreviewed AI financial posting.
  */
-import { parseStrictVoucherDate } from '../utils/strictVoucherDate.js';
+import { requireBookDate } from '../utils/bookDate.js';
 import { resolveColumns, valueFor } from '../utils/bulkSpreadsheet.js';
 const clean=x=>String(x??'').trim();
 const isContraNarration=text=>/\b(cash\s+(deposited|deposit)\s+(in|into|to)\s+(the\s+)?bank|bank\s+deposit|cash\s+withdrawn\s+from\s+bank|cash\s+withdrawal\s+from\s+bank)\b/i.test(text);
@@ -17,12 +17,12 @@ const categoryHint=text=>{
  if(/purchase invoice|cash purchase/i.test(text))return 'Cash Purchases (link invoice before accounting)';
  return '';
 };
-export const cashbookHeaders=['Date','Party Name','Remarks','Mode','Debit','Credit'];
+export const cashbookHeaders=['Date','Party Name','Remarks','Debit','Credit'];
 export function readCashbookRows(rows){
  if(!Array.isArray(rows)||!rows.length)throw new Error('No Cashbook entries found');
  const spec=[{key:'date',label:'Date',required:true},{key:'particulars',label:'Remarks',aliases:['particulars','narration','description','remark'],required:true},
   {key:'debit',label:'Debit',required:true},{key:'credit',label:'Credit',required:true},
-  {key:'mode',label:'Mode',required:true},
+  {key:'mode',label:'Mode'},
   {key:'partyName',label:'Party Name',aliases:['party','payee'],required:true},
   {key:'partyType',label:'Party Type'}];
  const cols=resolveColumns(rows[0],spec);
@@ -35,7 +35,7 @@ export function readCashbookRows(rows){
     partyName:clean(valueFor(row,cols.partyName)),partyType:clean(valueFor(row,cols.partyType)).toUpperCase()};
   try{
    const dateText=clean(valueFor(row,cols.date));
-   const iso=parseStrictVoucherDate(dateText).toISOString().slice(0,10);
+   const iso=requireBookDate(dateText).toISOString().slice(0,10);
    const particulars=String(row[cols.particulars]??'');
    if(!particulars.trim()||particulars.length>2000)throw new Error('Remarks is required (maximum 2,000 characters)');
    const mode=cashBulkMode(valueFor(row,cols.mode));

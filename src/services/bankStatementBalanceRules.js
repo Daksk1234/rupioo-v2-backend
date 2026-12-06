@@ -1,3 +1,5 @@
+import { cashClosingBalance } from './cashbookBalanceMath.js';
+
 /**
  * Bank-book (statement) balances use the BANK's movement convention:
  * CREDIT = money IN, DEBIT = money OUT.
@@ -10,17 +12,15 @@ export const bankStatementOpening = ({ amount = 0, type = 'CR' } = {}) => {
 };
 
 /**
- * Bank Accounts stores company-ledger openings: DR is funds held at the bank,
- * CR is an overdraft. Only legacy openings imported FROM a statement use the
- * bank's opposite DR/CR labels. Convert once before applying bank movements.
+ * For the Bank Statement projection, Bank Accounts' saved FY opening side
+ * is authoritative: CR remains CR (positive), DR remains DR (negative).
+ * MANUAL, LEGACY and STATEMENT sources all use the same convention.
+ * This helper does not change the stored opening or accounting journals.
  */
-export const bankAccountOpening = ({ amount = 0, type = 'DR', source = 'MANUAL' } = {}) => {
-  if (String(source).toUpperCase() === 'STATEMENT') return bankStatementOpening({ amount, type });
-  const value = Math.abs(Number(amount) || 0);
-  return String(type).toUpperCase() === 'CR' ? -value : value;
-};
+export const bankAccountOpening = ({ amount = 0, type = 'DR' } = {}) =>
+  bankStatementOpening({ amount, type });
 export const bankStatementNext = (previous, debit = 0, credit = 0) =>
-  Math.round((Number(previous || 0) - Number(debit || 0) + Number(credit || 0) + Number.EPSILON) * 100) / 100;
+  cashClosingBalance(previous, { debit, credit });
 export const bankStatementSide = value => Number(value || 0) < 0 ? 'Dr' : 'Cr';
 
 /** Bank-to-bank transfer movements, never a customer receipt/payment. */

@@ -537,12 +537,12 @@ companyUnitSchema.index({ tenantKey: 1, code: 1 }, { unique: true });
 
 const productCategorySchema = new Schema({
   tenantKey: { type: String, required: true, index: true },
-  code: { type: String, required: true, uppercase: true, index: true },
   name: { type: String, required: true, index: true },
-  subcategories: [{ code: String, name: String, status: { type: String, default: "ACTIVE" } }],
+  nameKey: { type: String },
+  subcategories: [{ name: String, status: { type: String, default: "ACTIVE" } }],
   status: { type: String, default: "ACTIVE", index: true }
 }, { timestamps: true });
-productCategorySchema.index({ tenantKey: 1, code: 1 }, { unique: true });
+productCategorySchema.index({ tenantKey: 1, nameKey: 1 }, { unique: true, partialFilterExpression: {nameKey:{$type:"string"}}, name:"category_name_key_unique" });
 
 const customerGradeSchema = new Schema({
   tenantKey: { type: String, required: true, index: true },

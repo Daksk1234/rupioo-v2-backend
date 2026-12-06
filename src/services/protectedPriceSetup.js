@@ -164,5 +164,5 @@ export function defaultPriceReserves(rules=[],grades=[]) {
   const quantityMax=ceilPrice((quantity.reduce((factor,rule)=>factor*(1+Math.max(0,...(rule.slabs||[]).map(row=>Number(row.discountPct)||0))/100),1)-1)*100);
   return {...Object.fromEntries(Object.entries(remaining).map(([key,factor])=>[key,ceilPrice((factor-1)*100)])),
     gradePct:Number(highestActiveGrade(grades)?.discountPct)||0,
-    quantitySlabs:quantity.length===1&&quantity[0].slabMetric!=="AMOUNT"?(quantity[0].slabs||[]).map(row=>({...row})) : quantityMax>0?[{min:0,max:null,discountPct:quantityMax}]:[]};
+    quantitySlabs:quantity.length===1?(quantity[0].slabs||[]).map(row=>({...row})) : quantityMax>0?[{min:0,max:null,discountPct:quantityMax}]:[]};
 }

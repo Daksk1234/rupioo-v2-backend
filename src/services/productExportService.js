@@ -66,7 +66,13 @@ export function flattenProductDocument(document) {
   return cells;
 }
 
-export function createProductExportWorkbook(documents) {
+export function createProductExportWorkbook(documents, warehouseNames) {
+  if(warehouseNames instanceof Map){
+    const columns=[["Name","name"],["Average Purchase Price","averagePurchasePrice"],["Basic Unit","basicUnit"],["Category","category"],["Current Stock","currentStock"],["GST Rate","gstRate"],["HSN Code","hsnCode"],["Landed Cost","landedCost"],["Last Purchase Price","lastPurchasePrice"],["Minimum Profit Percent","minimumProfitPct"],["MRP","mrp"],["Opening Rate","openingRate"],["Opening FY","openingFinancialYear"],["Opening Stock","openingStock"],["Packing Unit","packingUnit"],["Profit Percent","profitPercentage"],["Qty in Bag","qtyInBag"],["Sale Price","salePrice"],["Sub Category","subCategory"],["Warehouse","warehouseId"]];
+    const book=XLSX.utils.book_new();
+    for(let offset=0;offset<Math.max(1,documents.length);offset+=MAX_SHEET_ROWS){const records=documents.slice(offset,offset+MAX_SHEET_ROWS);const sheet=XLSX.utils.aoa_to_sheet([columns.map(([label])=>label),...records.map(row=>columns.map(([,key])=>key==="warehouseId"?(warehouseNames.get(String(row.warehouseId))||""):key==="hsnCode"?String(row[key]??""):row[key]??""))]);sheet["!cols"]=columns.map(([label])=>({wch:Math.max(18,label.length+2)}));sheet["!autofilter"]={ref:sheet["!ref"]};XLSX.utils.book_append_sheet(book,sheet,offset?`Products ${offset/MAX_SHEET_ROWS+1}`:"Products");}
+    return book;
+  }
   const rows = documents.map(flattenProductDocument);
   const keys = new Set(rows.flatMap(row => [...row.keys()]));
   const priority = new Map(["_id", "sku", "name"].map((key, index) => [key, index]));

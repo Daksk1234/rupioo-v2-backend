@@ -83,11 +83,11 @@ test('deleting a posted receipt yields balanced reversal against old party',()=>
   assert.equal(grouped[0].lines.find(x=>x.accountCode==='SYS_CASH').credit,100);
   assert.equal(grouped[0].lines.find(x=>x.partyGlobalId==='A').debit,100);
 });
-test('correction endpoint includes full trail, journal transaction and strict Superadmin auth',()=>{
+test('correction endpoint retains balanced journals and strict Superadmin auth without writing a separate audit record',()=>{
   const src=readFileSync(new URL('../src/routes/transactions.js',import.meta.url),'utf8');
   assert.match(src,/router\.post\('\/book-corrections'/);
   assert.match(src,/if\(!isSuperadmin\(req\.auth\)\)/);
-  assert.match(src,/BookCorrectionAudit\.create/);
+  assert.doesNotMatch(src,/BookCorrectionAudit\.create/);
   assert.match(src,/session\.withTransaction/);
   assert.match(src,/recalculateBankRunningBalancesForVoucher/);
 });

@@ -223,10 +223,9 @@ async function importCategories(rows,ctx){
     const rawName=clean(first(r,["name","categoryName","category"]));
     const name=rawName||`Legacy Category ${legacyId||i+1}`;
     const complete=!!rawName;
-    const code=upper(first(r,["code","categoryCode"],rawName||`LEG_CAT_${i+1}`)).replace(/\s+/g,"_").slice(0,30);
     const subText=clean(first(r,["subcategories","subCategories","subcategory","subCategory"]));
-    const subs=subText?subText.split(/[,|;]/).map((x,j)=>({code:`${code}-${j+1}`,name:clean(x),status:"ACTIVE"})).filter(x=>x.name):[];
-    const doc=await ProductCategory.findOneAndUpdate({tenantKey:ctx.tenantKey,$or:[{"migration.legacyId":legacyId},{code}]},{$set:{tenantKey:ctx.tenantKey,code,name,subcategories:subs,status:activeInactiveStatus(r),migration:migrationMeta(legacyId,ctx.runId,complete,r)}},{upsert:true,new:true,setDefaultsOnInsert:true});
+    const subs=subText?subText.split(/[,|;]/).map((x,j)=>({name:clean(x),status:"ACTIVE"})).filter(x=>x.name):[];
+    const doc=await ProductCategory.findOneAndUpdate({tenantKey:ctx.tenantKey,$or:[{"migration.legacyId":legacyId},{nameKey:name.toLowerCase()}]},{$set:{tenantKey:ctx.tenantKey,nameKey:name.toLowerCase(),name,subcategories:subs,status:activeInactiveStatus(r),migration:migrationMeta(legacyId,ctx.runId,complete,r)}},{upsert:true,new:true,setDefaultsOnInsert:true});
     await saveMap({...ctx,entity:"categories",legacyId,newId:doc._id,status:complete?"IMPORTED":"IMPORTED_WITH_PENDING_FIELDS"});
     ctx.summary.categories.imported++;
     if(!complete){await stageIssue({...ctx,entity:"categories",legacyId,row:r,missing:["Category Name"]});ctx.summary.categories.incomplete++;}
@@ -251,11 +250,10 @@ async function importWarehouses(rows,ctx){
     const rawTitle=clean(first(r,["title","name","warehouseName","godownName","warehouse"]));
     const title=rawTitle||`Legacy Warehouse ${legacyId||i+1}`;
     const complete=!!rawTitle;
-    const reference=clean(first(r,["code","warehouseCode","reference"],`WH-${legacyId||i+1}`));
     let doc=await GenericRecord.findOne({tenantKey:ctx.tenantKey,app:"dms",resource:"warehouses","data.migration.legacyId":legacyId});
-    if(!doc) doc=await GenericRecord.findOne({tenantKey:ctx.tenantKey,app:"dms",resource:"warehouses",$or:[{reference},{title}]});
-    if(!doc) doc=new GenericRecord({tenantKey:ctx.tenantKey,app:"dms",resource:"warehouses",title,reference});
-    doc.title=title;doc.reference=reference;doc.status=activeInactiveStatus(r);doc.data={...(doc.data||{}),address:clean(first(r,["address","warehouseAddress"])),city:clean(first(r,["city"])),pincode:clean(first(r,["pincode","pin"])),migration:migrationMeta(legacyId,ctx.runId,complete,r)};await doc.save();
+    if(!doc) doc=await GenericRecord.findOne({tenantKey:ctx.tenantKey,app:"dms",resource:"warehouses",title});
+    if(!doc) doc=new GenericRecord({tenantKey:ctx.tenantKey,app:"dms",resource:"warehouses",title});
+    doc.title=title;doc.reference=undefined;doc.status=doc.data?.isMainWarehouse?"ACTIVE":activeInactiveStatus(r);doc.data={...(doc.data||{}),address:clean(first(r,["address","warehouseAddress"])),city:clean(first(r,["city"])),pincode:clean(first(r,["pincode","pin"])),migration:migrationMeta(legacyId,ctx.runId,complete,r)};await doc.save();
     await saveMap({...ctx,entity:"warehouses",legacyId,newId:doc._id,status:complete?"IMPORTED":"IMPORTED_WITH_PENDING_FIELDS"});ctx.summary.warehouses.imported++;
     if(!complete){await stageIssue({...ctx,entity:"warehouses",legacyId,row:r,missing:["Warehouse Name"]});ctx.summary.warehouses.incomplete++;}
   }

@@ -117,6 +117,7 @@ function initialMovement() {
     purchase: 0,
     purchaseValue: 0,
     outward: 0,
+    challanOutward: 0,
     outwardValue: 0,
     stockInOrder: 0,
     stockInOrderValue: 0,
@@ -215,7 +216,7 @@ export async function buildClosingStockRows({
   const fyStart = fyStartDate(financialYear);
   const periodEnd = endExclusive(period.to);
 
-  const [products, purchases, sales, orders, warehouses] = await Promise.all([
+  const [products, purchases, sales, orders, warehouses, challans] = await Promise.all([
     read(
       ProductModel,
       { tenantKey, status: { $nin: ["INACTIVE", "DELETED"] } },
@@ -236,6 +237,7 @@ export async function buildClosingStockRows({
       {
         tenantKey,
         financialYear,
+        invoiceType: { $ne: "PERFORMA" },
         date: { $gte: fyStart, $lt: periodEnd },
         status: { $nin: ["DELETED", "CANCELLED", "VOID", "DRAFT"] },
       },
@@ -260,6 +262,7 @@ export async function buildClosingStockRows({
       },
       { title: 1 },
     ),
+    models.Challan ? read(models.Challan, { tenantKey, financialYear, date: { $gte: fyStart, $lt: periodEnd }, status: "POSTED" }) : Promise.resolve([]),
   ]);
 
   // An order-linked tax invoice is Pending until actual delivery; never turn
@@ -301,6 +304,7 @@ export async function buildClosingStockRows({
   };
 
   for (const invoice of sales) {
+    if (U(invoice.invoiceType) === "PERFORMA" || ["PERFORMA", "CONVERTED", "CONVERTING"].includes(U(invoice.status))) continue;
     const ts = new Date(invoice.date || 0);
     if (Number.isNaN(ts.getTime()) || ts >= periodEnd) continue;
     const isOrderInvoice = Boolean(T(invoice.sourceOrderId) || U(invoice.billingMode)==="ORDER");
@@ -322,6 +326,16 @@ export async function buildClosingStockRows({
       );
       addInvoicedLink(invoice.sourceOrderId, item.productId, line.qty);
       addInvoicedLink(invoice.orderNo, item.productId, line.qty);
+    }
+  }
+
+  // Challan is counted once from its source document, not again from StockMovement.
+  // Optional document value is for reference only, not sales turnover.
+  for (const challan of challans) {
+    if (U(challan.status) !== "POSTED") continue;
+    for (const item of challan.items || []) {
+      addQtyValue(movement, item.productId, "outward", "outwardValue", N(item.qty), N(item.basicTotal));
+      addCount(movement, item.productId, "challanOutward", N(item.qty));
     }
   }
 
@@ -424,6 +438,7 @@ export async function buildClosingStockRows({
       stockInOrderTotal,
 
       outwardQty: R(x.outward),
+      challanOutwardQty: R(x.challanOutward),
       outwardRate: R(outwardRate),
       outwardTotal,
 
@@ -443,6 +458,7 @@ export async function buildClosingStockRows({
     stockInOrderQty: sum("stockInOrderQty"),
     stockInOrderTotal: sum("stockInOrderTotal"),
     outwardQty: sum("outwardQty"),
+    challanOutwardQty: sum("challanOutwardQty"),
     outwardTotal: sum("outwardTotal"),
     closingQty: sum("closingQty"),
     closingTotal: sum("closingTotal"),
@@ -452,9 +468,7 @@ export async function buildClosingStockRows({
     rows,
     summary,
     reportStyle: "OLD_DMS_CLOSING_STOCK",
-    source:
-      "V2 Product FY opening + all valid FY Purchase Invoices + all valid FY Sales Invoices + uninvoiced Sales Orders",
-    note:
-      "Old-DMS Closing Stock layout rebuilt on V2 data. Financial-year cumulative formula: FY Opening Stock + all FY Purchase quantities - uninvoiced Stock In Order - all FY Sales Invoice quantities = Closing Stock. Every valid Purchase Invoice is Inward product-wise and every valid Sales Invoice is Outward product-wise, regardless of delivery workflow. Once an order quantity is invoiced it leaves Stock In Order, so the quantity is deducted once only. Closing Rate uses weighted stock cost from Opening + Inward; Stock In Order and Outward rates show their order/sales basic-rate averages.",
+    source: "V2 FY opening, purchases, sales, posted stock challans and undelivered orders",
+    note: "Closing = FY opening + purchases - pending orders - outward. Outward includes direct sales, delivered order invoices and posted stock challans. Proforma invoices do not affect stock. Challan outward quantity is separately identified; its reference value is not sales turnover.",
   };
 }

@@ -51,14 +51,16 @@ export function buildInvoiceTaxSummary(rows = [], discountTotal = 0, chargesTota
     const rate = type === "NONE" ? 0 : Math.max(0, Number(row.gstRate ?? row.gstRateSnapshot) || 0);
     const hsn = String(row.hsnCode || row.hsnSnapshot || "NA");
     const key = `${hsn}|${rate}`;
-    const group = groups.get(key) || { hsn, rate, rawTaxable: 0 };
+    const group = groups.get(key) || { hsn, rate, rawTaxable: 0, explicitDiscount: 0 };
     group.rawTaxable = roundMoney(group.rawTaxable + taxable);
+    group.explicitDiscount = roundMoney(group.explicitDiscount + Number(row.priceListDiscountShare || 0));
     groups.set(key, group);
   }
   const grouped = [...groups.values()];
   const subtotal = roundMoney(grouped.reduce((sum, row) => sum + row.rawTaxable, 0));
   const discount = Math.min(subtotal, Math.max(0, roundMoney(discountTotal)));
-  const discounts = allocateMoney(discount, grouped.map(row => row.rawTaxable));
+  const explicit = roundMoney(grouped.reduce((sum,row)=>sum+row.explicitDiscount,0));
+  const discounts = explicit > 0 && explicit === discount ? grouped.map(row=>row.explicitDiscount) : allocateMoney(discount, grouped.map(row => row.rawTaxable));
   const charges = Math.max(0, roundMoney(chargesTotal));
   const maxRate = Math.max(0, ...grouped.map(row => row.rate));
   const out = grouped.map((row, index) => ({ ...row, taxable: roundMoney(row.rawTaxable - discounts[index]), isCharge: false }));

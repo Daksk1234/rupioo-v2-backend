@@ -1,3 +1,5 @@
+import { calculateSalesInvoice } from "./transactions.js";
+import { chooseOrderNumber, orderNumberSeries } from "../services/salesOrderNumberService.js";
 import {PriceDiscountRule} from "../models/index.js";
 import {mobileCompanyTargets} from '../services/companyTargetService.js';
 import {applyVariableDiscountsToOrder} from "../services/variableDiscountService.js";
@@ -1445,7 +1447,53 @@ router.get("/orders/suggestions/:globalId", async (req, res) => {
   } catch (error) { return fail(res, error.message, error.statusCode || 500); }
 });
 
+router.get("/orders/next-number", async (req,res) => {
+  try {
+    if (!isAdminAuth(req.auth)) return fail(res,"Administrator access required",403);
+    const financialYear = fyOf(req), tenantKey = req.auth.tenantKey;
+    const { SalesOrder } = financialModels(tenantKey,financialYear);
+    return ok(res,await orderNumberSeries({tenantKey,financialYear,SalesOrder}));
+  } catch(e) { return fail(res,e.message,e.statusCode||400); }
+});
+
+async function saveWebsiteOrder(req,res) {
+  try {
+    if (!isAdminAuth(req.auth)) return fail(res,"Administrator access required",403);
+    const tenantKey=req.auth.tenantKey, financialYear=req.params.id?(req.query.financialYear||fyOf(req)):fyOf(req);
+    const models=financialModels(tenantKey,financialYear), {SalesOrder,OrderEvent,OrderNotification}=models;
+    const id=req.params.id;
+    let existing=null;
+    if(id){
+      if(!objectIdText(id)) return fail(res,"Invalid order ID",400);
+      existing=await SalesOrder.findOne({_id:id,tenantKey,financialYear}).lean();
+      if(!existing)return fail(res,"Order not found",404);
+      if(!["ORDER_PLACED","CREDIT_HOLD","VERIFIED"].includes(existing.workflowStatus)||existing.reservation?.status==="RESERVED"||existing.reservation?.status==="PARTIAL"||existing.invoice?.invoiceId||(existing.invoices||[]).length||existing.customerOtpRequired)return fail(res,"Order can only be edited before stock reservation and warehouse release",409);
+      if(financialYearFromDate(req.body.date)!==financialYear)return fail(res,"An existing order cannot be moved to another financial year",400);
+    }
+    const raw=req.body.items||[];
+    if(!raw.length||new Set(raw.map(i=>String(i.productId))).size!==raw.length)return fail(res,"Add at least one product; combine duplicate product rows",400);
+    const calc=await calculateSalesInvoice({auth:req.auth,body:{...req.body,invoiceType:"INVOICE",sourceOrderId:"",creditOverrideApproved:false},orderQuote:true});
+    const customer=calc.customer;
+    const [ledger, exposure]=await Promise.all([
+      buildCustomerReceivableLedger({tenantKey,financialYear,customer}),
+      SalesOrder.aggregate([{$match:{tenantKey,financialYear,customerGlobalId:customer.globalCustomerId,status:{$in:["SUBMITTED","CREDIT_HOLD","APPROVED","PROCESSING"]},...(existing?{_id:{$ne:existing._id}}:{})}},{$group:{_id:null,total:{$sum:"$grandTotal"}}}]),
+    ]);
+    const receivableBeforeOrder=money(ledger.closingSigned),pendingOrderExposure=money(exposure[0]?.total||0),creditLimit=money(customer.creditLimit||customer.approvedTerms?.creditLimit||0);
+    const projectedExposure=money(Math.max(0,receivableBeforeOrder)+pendingOrderExposure+calc.grandTotal),exceededBy=creditLimit>0?money(Math.max(0,projectedExposure-creditLimit)):0,creditHold=exceededBy>0;
+    const orderNo=await chooseOrderNumber({tenantKey,financialYear,SalesOrder,manual:existing||req.body.manualOrderNo?req.body.orderNo:"",excludeId:id});
+    const workflowStatus=creditHold?"CREDIT_HOLD":"ORDER_PLACED";
+    const payload={tenantKey,financialYear,orderNo,date:calc.date,customerGlobalId:customer.globalCustomerId,customerNameSnapshot:customerName(customer),salespersonId:clean(customer.salespersonId||req.auth.sub),orderChannel:"DMS_WEB",source:"WEB",customerOtpRequired:false,warehouseId:calc.warehouseId,warehouseNameSnapshot:calc.warehouse?.title||"",items:calc.items.map(i=>({...i,rate:i.basicRate,basicRate:i.basicRate,saleRate:i.rate,listRate:i.basicRate,discountPct:0,variableDiscountShare:i.priceListDiscountShare||0})),subtotal:calc.lineSubtotal,discountTotal:calc.billDiscount,variableDiscountTotal:calc.variableDiscountTotal,appliedVariableDiscounts:calc.appliedVariableDiscounts,taxableTotal:calc.taxableTotal,taxTotal:calc.taxTotal,grandTotal:calc.grandTotal,roundOff:calc.roundOff,chargeOptions:calc.chargeOptions,adjustments:calc.adjustments,otherCharges:Number(req.body.otherCharges||0),gstType:calc.gstType,transportAssignment:calc.transportAssignment,arn:clean(req.body.arn),noOfPackages:Number(req.body.noOfPackages||0),deliveryBoy:clean(req.body.deliveryBoy),remarks:clean(req.body.remarks),status:creditHold?"CREDIT_HOLD":"SUBMITTED",workflowStatus,nextAction:creditHold?"Credit approval required":"Send to warehouse",lastWorkflowAt:new Date(),creditControl:{creditLimit,receivableBeforeOrder,pendingOrderExposure,availableBeforeOrder:creditLimit>0?money(Math.max(0,creditLimit-Math.max(0,receivableBeforeOrder)-pendingOrderExposure)):0,orderAmount:calc.grandTotal,projectedExposure,exceededBy,checkedAt:new Date(),holdReason:creditHold?`Credit limit exceeded by ₹${exceededBy}`:""}};
+    const order=existing?await SalesOrder.findOneAndUpdate({_id:id,tenantKey,financialYear,updatedAt:existing.updatedAt},{$set:payload},{new:true,runValidators:true}):await SalesOrder.create({...payload,createdBy:req.auth.sub,createdByNameSnapshot:req.auth.name||""});
+    if(!order)return fail(res,"Order changed while editing; reopen and try again",409);
+    const eventNo=makeId("EVT");
+    await OrderEvent.create({tenantKey,financialYear,eventNo,orderId:String(order._id),orderNo,type:existing?"ORDER_EDITED":"ORDER_CREATED",fromStatus:existing?.workflowStatus||"",toStatus:workflowStatus,note:existing?"Website order updated":"Website order created",actorId:req.auth.sub,actorNameSnapshot:req.auth.name||"",actorRole:req.auth.role,occurredAt:new Date(),audience:["DMS","CUSTOMER","SALESPERSON"]});
+    if(!existing)await OrderNotification.insertMany([{recipientType:"CUSTOMER",recipientId:customer.globalCustomerId},...(payload.salespersonId?[{recipientType:"SALESPERSON",recipientId:payload.salespersonId}]:[])].map(r=>({...r,tenantKey,financialYear,notificationNo:makeId("NTF"),orderId:String(order._id),orderNo,eventNo,channel:"IN_APP",title:`Order ${orderNo} received`,body:creditHold?"Waiting for credit approval":"Waiting for warehouse release",data:{workflowStatus},status:"PENDING"})));
+    return ok(res,order,existing?"Order updated":"Order created",existing?200:201);
+  } catch(e) { return fail(res,e.code===11000?"Order number already exists. Refresh and try again.":e.message,e.code===11000?409:e.statusCode||400,e.errors?Object.values(e.errors).map(x=>x.message):undefined); }
+}
+router.put("/orders/:id",saveWebsiteOrder);
 router.post("/orders", async (req, res) => {
+  if (req.body.invoiceForm === true && upper(req.body.orderChannel) === "DMS_WEB") return saveWebsiteOrder(req,res);
   try {
     const financialYear = fyOf(req); const customer = await requireVisibleCustomer(req, req.body.customerGlobalId); const rawItems = Array.isArray(req.body.items) ? req.body.items : [];
     if (!rawItems.length) return fail(res, "Add at least one product to the order", 400);
@@ -1500,8 +1548,7 @@ router.post("/orders", async (req, res) => {
     const availableBeforeOrder = creditLimit > 0 ? money(Math.max(0, creditLimit - Math.max(0, receivableBeforeOrder) - pendingOrderExposure)) : 0;
     const exceededBy = creditLimit > 0 ? money(Math.max(0, projectedExposure - creditLimit)) : 0;
     const creditHold = creditLimit > 0 && exceededBy > 0;
-    let orderNo = clean(req.body.orderNo) || makeId("SO");
-    while (await SalesOrder.exists({ tenantKey: req.auth.tenantKey, financialYear, orderNo })) orderNo = makeId("SO");
+    const orderNo = await chooseOrderNumber({tenantKey:req.auth.tenantKey,financialYear,SalesOrder,manual:req.body.orderNo});
     const requestedChannel = upper(req.body.orderChannel);
     const orderChannel = ["DMS", "DMS_WEB", "CUSTOMER", "SALESPERSON_ON_BEHALF"].includes(requestedChannel)
       ? requestedChannel

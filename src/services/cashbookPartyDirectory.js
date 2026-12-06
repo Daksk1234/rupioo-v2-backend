@@ -1,11 +1,11 @@
+import {loadFinancialPartyUsers} from "./financialPartyMaster.js";
 import { CustomerLink, GlobalCustomer, User, Transporter } from '../models/index.js';
 
 export async function loadCashBulkPartyDirectory(tenantKey) {
   const [customers,users,transporters]=await Promise.all([
     CustomerLink.find({tenantKey,status:{$nin:['INACTIVE','DEACTIVATED']},systemKey:{$ne:'CASH'}})
       .select('globalCustomerId localName displayIdentifier').lean(),
-    User.find({tenantKey,status:'ACTIVE',systemManaged:{$ne:true},ledgerNodeKind:{$ne:'GROUP'},
-      'accountingProfile.systemAccountCode':{$ne:'SYS_CASH'}}).select('_id name').lean(),
+    loadFinancialPartyUsers(tenantKey,"_id name role ledgerNodeKind tallyAccountTypeCode accountingMappings"),
     Transporter.find({tenantKey,status:'ACTIVE'}).select('_id name').lean(),
   ]);
   const ids=[...new Set(customers.map(x=>String(x.globalCustomerId||'')).filter(Boolean))];
@@ -19,7 +19,7 @@ export async function loadCashBulkPartyDirectory(tenantKey) {
       name:x.localName||g?.tradeName||g?.legalName,id:x.globalCustomerId,type:'CUSTOMER',
       aliases:[x.displayIdentifier,g?.tradeName,g?.legalName],
     };}),
-    ...users.map(x=>({name:x.name,id:`USER:${x._id}`,type:'USER'})),
+    ...users.filter(x=>x.tallyAccountTypeCode!=="SYS_CASH"&&!(x.accountingMappings||[]).some(m=>m.systemAccountCode==="SYS_CASH"&&m.status!=="INACTIVE")).map(x=>({name:x.name,id:`USER:${x._id}`,type:'USER'})),
     ...transporters.map(x=>({name:x.name,id:`TRANSPORTER:${x._id}`,type:'TRANSPORTER'})),
   ].filter(x=>x.id&&x.name&&String(x.name).trim().toUpperCase()!=='CASH');
 }

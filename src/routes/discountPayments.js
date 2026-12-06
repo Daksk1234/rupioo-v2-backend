@@ -1,5 +1,7 @@
 import express from 'express';
-import { CustomerLink } from '../models/index.js';
+import {monthlyProductAchievements,yearlyProductRewards} from '../services/productTargetDiscountService.js';
+import { CustomerLink,GenericRecord } from '../models/index.js';
+import {createHash} from 'node:crypto';
 import { requireAuth } from '../middleware/auth.js';
 import { canPageAction } from '../config/permissionPageMap.js';
 import { isAdminAuth } from '../utils/adminAccess.js';
@@ -26,6 +28,40 @@ export function createDiscountPaymentRouter(){
     const targetAchievements=req.query.customerGlobalId?await discountTargetAchievements({tenantKey:req.auth.tenantKey,financialYear:clean(req.query.financialYear),customerGlobalId:clean(req.query.customerGlobalId),date:clean(req.query.date),rules}):{};
     const customer=req.query.customerGlobalId?await CustomerLink.findOne({tenantKey:req.auth.tenantKey,globalCustomerId:clean(req.query.customerGlobalId),status:'ACTIVE'}).select('gradeCode').lean():null;
     return ok(res,{rules,targetAchievements,gradeCode:customer?.gradeCode||''});
+  }));
+  router.get('/product-achievement',safe(async(req,res)=>{
+    res.set('Cache-Control','no-store');
+    if(!canBill(req.auth))return fail(res,'Invoice view permission required',403);
+    const tenantKey=req.auth.tenantKey,customerGlobalId=clean(req.query.customerGlobalId),financialYear=clean(req.query.financialYear),date=clean(req.query.date);
+    if(!/^\d{4}-\d{2}$/.test(financialYear)||!/^\d{4}-\d{2}-\d{2}$/.test(date))return fail(res,'Valid date and financial year required',400);
+    const y=Number(date.slice(0,4))-(Number(date.slice(5,7))<4?1:0);
+    if(financialYear!==`${y}-${String((y+1)%100).padStart(2,'0')}`)return fail(res,'Date and financial year must match',400);
+    const customer=await CustomerLink.exists({tenantKey,globalCustomerId:customerGlobalId,status:'ACTIVE'});
+    if(!customer)return fail(res,'Active customer required',400);
+    return ok(res,{achievements:await monthlyProductAchievements({tenantKey,customerGlobalId,financialYear,date,excludeInvoiceId:clean(req.query.excludeInvoiceId)})});
+  }));
+  router.get('/yearly-product-rewards',safe(async(req,res)=>{
+    if(!isAdminAuth(req.auth))return fail(res,'Superadmin access required',403);
+    const tenantKey=req.auth.tenantKey,customerGlobalId=clean(req.query.customerGlobalId),financialYear=clean(req.query.financialYear);
+    if(!await CustomerLink.exists({tenantKey,globalCustomerId:customerGlobalId}))return fail(res,'Customer not found',404);
+    const result=await yearlyProductRewards({tenantKey,customerGlobalId,financialYear});
+    const saved=await GenericRecord.find({tenantKey,app:'dms',resource:'yearly-product-rewards','data.customerGlobalId':customerGlobalId,'data.financialYear':financialYear}).lean();
+    const approvals=new Map(saved.map(r=>[r.data.productId,{reference:r.reference,status:r.status,mode:r.data.mode,amount:r.amount,quantity:r.quantity}]));
+    return ok(res,{...result,items:result.items.map(row=>({...row,approval:approvals.get(row.productId)||null}))});
+  }));
+  router.post('/yearly-product-rewards/approve',safe(async(req,res)=>{
+    if(!isAdminAuth(req.auth))return fail(res,'Superadmin access required',403);
+    const tenantKey=req.auth.tenantKey,customerGlobalId=clean(req.body.customerGlobalId),financialYear=clean(req.body.financialYear),productId=clean(req.body.productId),mode=clean(req.body.mode);
+    if(!['MONEY','GOODS'].includes(mode))return fail(res,'Choose money or goods',400);
+    if(!await CustomerLink.exists({tenantKey,globalCustomerId:customerGlobalId}))return fail(res,'Customer not found',404);
+    const result=await yearlyProductRewards({tenantKey,customerGlobalId,financialYear});
+    const reward=result.items.find(r=>r.productId===productId);
+    if(!reward?.eligible||!(reward.percent>0)||(mode==='MONEY'?reward.rewardAmount<=0:reward.rewardQty<=0))return fail(res,'Product reward is not eligible',409);
+    const id=createHash('sha256').update(JSON.stringify([tenantKey,financialYear,customerGlobalId,productId,'yearly-product-rewards'])).digest('hex').slice(0,24);
+    try{
+      const record=await GenericRecord.create({_id:id,tenantKey,app:'dms',resource:'yearly-product-rewards',reference:`YTR-${id.toUpperCase()}`,title:`Yearly reward: ${reward.productName}`,status:'APPROVED_PENDING_FULFILMENT',date:new Date(),amount:mode==='MONEY'?reward.rewardAmount:0,quantity:mode==='GOODS'?reward.rewardQty:0,createdBy:req.auth.sub,data:{...reward,mode,customerGlobalId,financialYear,dueDate:result.dueDate}});
+      return ok(res,{reference:record.reference,status:record.status});
+    }catch(e){if(e.code===11000)return fail(res,'This product reward was already approved for this customer and FY',409);throw e;}
   }));
   // Keep retired endpoints explicit so older clients cannot create discount drafts.
   router.post('/',(req,res)=>fail(res,'Invoice discounts have been removed',410));

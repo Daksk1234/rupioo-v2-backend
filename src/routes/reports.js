@@ -3,11 +3,15 @@ import { requireAuth } from "../middleware/auth.js";
 import { ok, fail } from "../utils/http.js";
 import { isAdminAuth } from "../utils/adminAccess.js";
 import { financialModels } from "../services/accountingService.js";
+import { loadEffectiveLedgerRows } from "../services/effectiveLedgerRows.js";
 import { canonicalBankType, inspectBankLedgerRows } from "../services/bankLedgerIntegrityService.js";
 import { GenericRecord, Product, CustomerLink, CompanyProfile, CompanyLedger, Lead, Employee, Candidate, JobOpening } from "../models/index.js";
 import { sendBusinessEmail } from "../services/mailService.js";
 import { buildLedgerPdf } from "../services/simplePdfService.js";
+import { invoiceAssetBuffer } from "../services/invoiceAssetsService.js";
 import XLSX from "xlsx";
+import { buildUnifiedCommercialReport } from "../services/unifiedCommercialReportService.js";
+import { SUMMARY_COLUMNS, PARTY_COLUMNS, FILTER_KEYS } from "../services/unifiedReportMath.js";
 import PDFDocument from "pdfkit";
 import { buildGstReport, buildGstReportBundle } from "../services/gstReportsService.js";
 import { createFullGstWorkbook } from "../services/gstReportExportService.js";
@@ -389,6 +393,10 @@ async function buildLedgerStatement({ tenantKey, financialYear, entityType = "PA
   const entity = await resolveLedgerEntity({ tenantKey, entityType, entityId });
   const opening = await effectiveLedgerOpening({ tenantKey, entity, financialYear: fy });
   let source = await fetchLedgerSourceRows({ tenantKey, entity, financialYear: fy });
+  // Fold only after legacy fallback and source integrity validation, before
+  // opening/period filters, running balance, PDF, Excel or email generation.
+  const { BookCorrection } = financialModels(tenantKey, fy);
+  source = await loadEffectiveLedgerRows({ BookCorrection, tenantKey, financialYear: fy, rows: source });
   source = await attachSourceDocuments({ tenantKey, financialYear: fy, rows: source });
 
   const from = cleanText(startDate);
@@ -411,7 +419,8 @@ async function buildLedgerStatement({ tenantKey, financialYear, entityType = "PA
     const transactionType = cleanText(entry.transactionType);
     const narration = cleanText(entry.narration);
     const receiptPayment = ["RECEIPT", "PAYMENT"].includes(transactionType.toUpperCase());
-    const particular = receiptPayment && narration ? `${entity.name} - ${narration}` : entity.name;
+    const linkedJournal = transactionType.toUpperCase() === "JOURNAL" && /^(Unlinked book correction|Book movement linked to)/.test(narration);
+    const particular = (receiptPayment || linkedJournal) && narration ? `${entity.name} - ${narration}` : entity.name;
     return {
       id: cleanText(entry._id),
       date: entry.date,
@@ -573,6 +582,21 @@ router.get("/ledger/export.xlsx", async (req, res) => {
   }
 });
 
+// Reuse the authenticated company's saved invoice logo for ledger PDFs.
+// Keep asset identifiers private and leave JSON and Excel statements unchanged.
+async function ledgerPdfCompanyLogo(tenantKey) {
+  const company = await CompanyProfile.findOne({ tenantKey })
+    .select("tenantKey previousTenantKeys logoFileId").lean();
+  if (!company?.logoFileId) return null;
+  try {
+    return await invoiceAssetBuffer(company.logoFileId, company);
+  } catch (error) {
+    // A missing/corrupt legacy logo must not stop a ledger export.
+    console.warn("Ledger PDF: company logo unavailable", error?.statusCode || error?.code || "IMAGE_ERROR");
+    return null;
+  }
+}
+
 router.get("/ledger/pdf", async (req, res) => {
   try {
     const data = await buildLedgerStatement({
@@ -583,7 +607,8 @@ router.get("/ledger/pdf", async (req, res) => {
       startDate: req.query.startDate,
       endDate: req.query.endDate,
     });
-    const pdf = await buildLedgerPdf({ company: data.company, customer: { localName: data.entity.name }, financialYear: data.financialYear, entries: data.rows, summary: data.summary, opening: data.opening });
+    const companyLogo = await ledgerPdfCompanyLogo(req.auth.tenantKey);
+    const pdf = await buildLedgerPdf({ company: data.company, companyLogo, customer: { localName: data.entity.name }, financialYear: data.financialYear, entries: data.rows, summary: data.summary, opening: data.opening });
     res.setHeader("Content-Type", "application/pdf");
     res.setHeader("Content-Disposition", `inline; filename="Ledger_${safeFilePart(data.entity.name)}_${data.financialYear}.pdf"`);
     return res.send(pdf);
@@ -602,7 +627,8 @@ router.post("/ledger/email", async(req,res)=>{
     const customer=await CustomerLink.findOne({tenantKey:req.auth.tenantKey,globalCustomerId:entityId,status:{$nin:["INACTIVE","DEACTIVATED"]}}).lean();
     if(!customer)return fail(res,"Party not found",404);
     const to=ledgerEmailOf(customer);if(!to)return fail(res,"Selected party does not have an email address",400);
-    const pdf=await buildLedgerPdf({company:data.company,customer:{localName:data.entity.name},financialYear:data.financialYear,entries:data.rows,summary:data.summary,opening:data.opening});
+    const companyLogo=await ledgerPdfCompanyLogo(req.auth.tenantKey);
+    const pdf=await buildLedgerPdf({company:data.company,companyLogo,customer:{localName:data.entity.name},financialYear:data.financialYear,entries:data.rows,summary:data.summary,opening:data.opening});
     await sendBusinessEmail({
       to,
       subject:`Ledger Statement - ${data.entity.name} - ${data.financialYear}`,
@@ -809,6 +835,51 @@ router.get("/run",async(req,res)=>{
     implementation:'EXISTING_V2_UNVERIFIED',note:'Existing V2 report. Old-DMS calculation parity has not been verified.',branding:{footer:"This page is generated by the Rupioo Global System."}},"Report generated");
 });
 
+
+// The new combined report uses identical filters for screen and Excel output.
+router.get(["/commercial-summary/:kind", "/commercial-summary/:kind/xlsx", "/commercial-summary/:kind/pdf"], async (req,res)=>{
+  try {
+    const {kind}=req.params;
+    if(!['sales','purchase','party'].includes(kind)) return fail(res,'Unknown report',404);
+    const tenantKey=req.auth.tenantKey;
+    const financialYear=kind==='party'?undefined:await resolveFinancialYear({tenantKey,requested:req.query.financialYear});
+    const filters=Object.fromEntries([...FILTER_KEYS,'view','period','dateFrom','dateTo'].map(k=>[k,typeof req.query[k]==='string'?req.query[k]:'']));
+    const data=await buildUnifiedCommercialReport({tenantKey,financialYear,kind,filters});
+    const exportType=req.path.endsWith('/xlsx')?'xlsx':req.path.endsWith('/pdf')?'pdf':'';
+    if(!exportType)return ok(res,data,'Report generated');
+    const columns=(kind==='party'?PARTY_COLUMNS:SUMMARY_COLUMNS).map(([k,label])=>[k,kind==='purchase'&&k==='personName'?'Purchase User Name':label]);
+    const body=data.rows.map(r=>columns.map(([k])=>r[k]??''));
+    const totalRow=columns.map(([k],i)=>i===0?'TOTAL':data.totals[k]??'');
+    if(exportType==='pdf'){
+      const doc=new PDFDocument({size:kind==='party'?'A3':'A2',layout:'landscape',margin:30,autoFirstPage:false});
+      res.setHeader('Content-Type','application/pdf');
+      res.setHeader('Content-Disposition',`attachment; filename="${kind}-report${financialYear?'-'+financialYear:''}.pdf"`);
+      doc.pipe(res);
+      let widths=[],y=0;
+      const display=(value,k)=>typeof value==='number'&&Object.prototype.hasOwnProperty.call(data.totals,k)?value.toLocaleString('en-IN',{minimumFractionDigits:2,maximumFractionDigits:2}):String(value??'');
+      const draw=(values,header=false,total=false)=>{
+        doc.font(header||total?'Helvetica-Bold':'Helvetica').fontSize(9);
+        const strings=values.map((v,i)=>display(v,columns[i][0]));
+        const h=Math.max(20,...strings.map((v,i)=>doc.heightOfString(v,{width:widths[i]-10})+10));
+        if(!header&&y+h>doc.page.height-30){newPage();doc.font(total?'Helvetica-Bold':'Helvetica').fontSize(9);}
+        let x=30;
+        strings.forEach((v,i)=>{if(header||total)doc.rect(x,y,widths[i],h).fill('#e5e7eb');doc.rect(x,y,widths[i],h).lineWidth(.3).stroke('#b4bdc7');doc.fillColor('#111827').text(v,x+5,y+5,{width:widths[i]-10,height:h-8,align:typeof values[i]==='number'?'right':'left',ellipsis:true,lineBreak:true});x+=widths[i];});
+        y+=h;
+      };
+      function newPage(){doc.addPage();const weights=columns.map(([k])=>['partyName','productName','personName','warehouse','territory'].includes(k)?1.8:1);const unit=(doc.page.width-60)/weights.reduce((a,b)=>a+b,0);widths=weights.map(w=>w*unit);doc.font('Helvetica-Bold').fontSize(13).fillColor('#111827').text(`${kind==='party'?'Party Wise':kind==='purchase'?'Purchase Summary':'Sales Summary'} Report${financialYear?' | FY '+financialYear:''}`,30,30);y=54;draw(columns.map(c=>c[1]),true);}
+      newPage();body.forEach(row=>draw(row));draw(totalRow,false,true);doc.end();return;
+    }
+    const sheet=XLSX.utils.aoa_to_sheet([columns.map(c=>c[1]),...body]);
+    XLSX.utils.sheet_add_aoa(sheet,[totalRow],{origin:-1});
+    sheet['!cols']=columns.map(([k,label])=>({wch:Math.max(label.length+2,['partyName','productName','personName','warehouse','territory'].includes(k)?28:15)}));
+    sheet['!autofilter']={ref:XLSX.utils.encode_range({s:{r:0,c:0},e:{r:body.length,c:columns.length-1}})};
+    const workbook=XLSX.utils.book_new();XLSX.utils.book_append_sheet(workbook,sheet,'Report');
+    const buffer=XLSX.write(workbook,{type:'buffer',bookType:'xlsx'});
+    res.setHeader('Content-Type','application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition',`attachment; filename="${kind}-report${financialYear?'-'+financialYear:''}.xlsx"`);
+    return res.send(buffer);
+  } catch(error){return fail(res,error.message,error.statusCode||error.status||500);}
+});
 
 const salesAnalysisArgs = async (req) => {
   const tenantKey = req.auth.tenantKey;

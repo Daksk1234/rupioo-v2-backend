@@ -1,6 +1,7 @@
 import {CompanyProfile,BankAccount} from '../models/index.js';
 import {financialCollectionExists,financialModels} from './accountingService.js';
 import {loadCashSalesCashbook} from './cashSalesCashbookService.js';
+import {resolvePartyDisplayMap} from './transactionDisplayService.js';
 import {cashAmount} from './cashbookBalanceMath.js';
 import {applyCashCorrections} from './superadminBookCorrectionRules.js';
 import {discoverFinancialYears,normalizeYears,validFY} from './financialYearDiscoveryService.js';
@@ -139,7 +140,9 @@ export async function loadCashbookSourceRows({tenantKey,financialYear}){
   // Accounting date is the posted cash journal date, not collector custody date.
   const confirmed=new Set(postedCashierReceiptNos);
   const datedReceipts=receipts.map(r=>confirmed.has(String(r.receiptNo))?{...r,date:journals.get(String(r.receiptNo)).date}:r);
-  return {salesRows:sales.rows,receipts:datedReceipts,payments,postedCashierReceiptNos,bankCashLines:namedBankLines};
+  const partyNames=await resolvePartyDisplayMap(tenantKey,[...receipts.map(x=>x.customerGlobalId),...payments.map(x=>x.partyGlobalId)]);
+  const named=(row,ref)=>({...row,partyNameSnapshot:row.partyNameSnapshot&&row.partyNameSnapshot!==ref?row.partyNameSnapshot:(partyNames.get(String(ref))?.name||row.partyNameSnapshot||'')});
+  return {salesRows:sales.rows,receipts:datedReceipts.map(row=>named(row,row.customerGlobalId)),payments:payments.map(row=>named(row,row.partyGlobalId)),postedCashierReceiptNos,bankCashLines:namedBankLines};
 }
 
 async function loadYear({tenantKey,financialYear},openingBalance=0){

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import mongoose from "mongoose";
 import XLSX from "xlsx";
 import products from "../src/routes/products.js";
-import {Product} from "../src/models/index.js";
+import {Product,GenericRecord} from "../src/models/index.js";
 import {createProductExportWorkbook, flattenProductDocument, productListFilter} from "../src/services/productExportService.js";
 
 const {ObjectId, Decimal128, Long, Binary} = mongoose.mongo.BSON;
@@ -85,27 +85,30 @@ const exportHandler=products.stack.find(layer=>layer.route?.path==="/export-data
 const request=(role="SUPERADMIN")=>({auth:{tenantKey:"company-a",role,permissions:["dms.product.product_creation.download"]},query:{q:"Widget",tenantKey:"company-b",page:2,limit:1}});
 const response=()=>({statusCode:200,headers:{},status(code){this.statusCode=code;return this;},json(payload){this.payload=payload;return this;},setHeader(key,value){this.headers[key]=value;},send(body){this.body=body;return this;}});
 
-test("download endpoint queries MongoDB directly and returns every stored admin field in real XLSX", async t => {
+test("download endpoint returns the requested business columns and warehouse names in real XLSX", async t => {
+  t.mock.method(GenericRecord,"find",()=>({select(){return this;},async lean(){return [{_id:"w1",title:"Main Warehouse"}];}}));
   let rawRead=false;
   t.mock.method(Product,"find",()=>assert.fail("Do not export shaped/paginated list data"));
   t.mock.method(Product.collection,"find",filter=>{
     rawRead=true;assert.equal(filter.tenantKey,"company-a");assert.ok(filter.$or[0].name.test("Widget"));assert.equal(filter.limit,undefined);
-    return {sort(){return this;},async toArray(){return [{_id:"id",name:"Widget",minimumProfitPct:4,pricingScheme:"CUSTOM",unmodeledKey:{a:5}}];}};
+    return {sort(){return this;},async toArray(){return [{_id:"id",name:"Widget",warehouseId:"w1",minimumProfitPct:4,pricingScheme:"CUSTOM",unmodeledKey:{a:5}}];}};
   });
   const res=response();await exportHandler(request(),res);
   assert.equal(res.statusCode,200,JSON.stringify(res.payload));assert.ok(rawRead);assert.ok(Buffer.isBuffer(res.body));
   assert.match(res.headers["Content-Disposition"],/\.xlsx/);assert.match(res.headers["Content-Type"],/spreadsheetml/);
   assert.equal(res.body.subarray(0,2).toString(),"PK");
   const [headers,values]=grid(XLSX.read(res.body,{type:"buffer"}));
-  assert.equal(values[headers.indexOf("unmodeledKey.a")],5);assert.equal(values[headers.indexOf("minimumProfitPct")],4);
-  assert.equal(values[headers.indexOf("pricingScheme")],"CUSTOM");
+  assert.deepEqual(headers,["Name","Average Purchase Price","Basic Unit","Category","Current Stock","GST Rate","HSN Code","Landed Cost","Last Purchase Price","Minimum Profit Percent","MRP","Opening Rate","Opening FY","Opening Stock","Packing Unit","Profit Percent","Qty in Bag","Sale Price","Sub Category","Warehouse"]);
+  assert.equal(values[headers.indexOf("Minimum Profit Percent")],4);
+  assert.equal(values[headers.indexOf("Warehouse")],"Main Warehouse");
 });
 
 test("download preserves the existing non-admin management-field restrictions", async t => {
+  t.mock.method(GenericRecord,"find",()=>({select(){return this;},async lean(){return [];}}));
   t.mock.method(Product.collection,"find",()=>({sort(){return this;},async toArray(){return [{name:"Widget",minimumProfitPct:4,pricingScheme:"CUSTOM",customKey:5}];}}));
   const res=response();await exportHandler(request("EMPLOYEE"),res);
-  assert.equal(res.statusCode,200);const [headers]=grid(XLSX.read(res.body,{type:"buffer"}));
-  assert.ok(!headers.includes("minimumProfitPct"));assert.ok(!headers.includes("pricingScheme"));assert.ok(headers.includes("customKey"));
+  assert.equal(res.statusCode,200);const [headers,values]=grid(XLSX.read(res.body,{type:"buffer"}));
+  assert.equal(values[headers.indexOf("Minimum Profit Percent")],"");assert.ok(!headers.includes("pricingScheme"));assert.ok(!headers.includes("customKey"));
 });
 
 test("download rejects missing permission or tenant before accessing MongoDB", async t => {

@@ -226,3 +226,19 @@ export function rollupTargetLeaves(hierarchy,leafPlans){
   }
   return nodes;
 }
+
+// Display newly assigned customers immediately without publishing zero targets.
+// On save, only the chosen customer is attached to the published revision.
+export function attachPendingTargetCustomers(savedNodes,customers,currentMonth,onlyNodeKey=""){
+  const nodes=structuredClone(savedNodes),map=new Map(nodes.map(n=>[n.nodeKey,n]));
+  const months=(map.get('COMPANY')?.monthly||[]).filter(m=>m.month>=currentMonth).map(m=>m.month);
+  if(!months.length)return nodes;
+  for(const c of customers){
+    const id=String(c.globalCustomerId||''),key=`CUSTOMER:${id}`,parent=map.get(`USER:${c.salespersonId}`);
+    if(!id||map.has(key)||!parent||parent.hierarchyRole!=='SALES_PERSON'||(onlyNodeKey&&key!==onlyNodeKey))continue;
+    const node={nodeKey:key,parentKey:parent.nodeKey,level:'CUSTOMER',entityId:id,entityName:c.localName||id,hierarchyRole:'CUSTOMER',hierarchyLabel:'Customer',depth:parent.depth+1,customerIds:[id],children:[],historySales:0,capacityWeight:1,annual:{sales:0},productTargets:[],monthly:months.map(month=>({month,sales:0,productTargets:[]})),pendingAssignment:true};
+    nodes.push(node);map.set(key,node);parent.children=[...new Set([...(parent.children||[]),key])];
+    let cursor=parent;while(cursor){cursor.customerIds=[...new Set([...(cursor.customerIds||[]),id])];cursor=map.get(cursor.parentKey);}
+  }
+  return nodes;
+}

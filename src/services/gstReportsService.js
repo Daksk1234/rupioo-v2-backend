@@ -225,7 +225,7 @@ function hsnBucketForInvoice(inv, party, company, side = "sales") {
         const uqc = text(item.unit);
         const unit = units.get(uqc) || {hsn:text(item.hsnSnapshot)||"-", description:text(item.nameSnapshot), uqc, qty:0, base:0};
         unit.qty = r2(unit.qty + N(item.qty));
-        unit.base = r2(unit.base + Math.max(0,N(item.taxable)));
+        unit.base = r2(unit.base + Math.max(0,N(item.taxable)-N(item.priceListDiscountShare)));
         units.set(uqc, unit);
       }
     }

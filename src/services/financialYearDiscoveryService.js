@@ -18,7 +18,7 @@ const relevant=new Set([
   'banktransfers','expenses','creditnotes','bankstatementimports',
   'warehouseclosings','orderdeliveryevents','deliveries',
   'ordernotifications','orderevents','promisetopays','deliveryruns',
-  'salespersondayclosings',
+  'salespersondayclosings','challans',
 ]);
 const cache=new Map();
 const ttl=30000;

@@ -17,13 +17,13 @@ test('CASH Create Transaction has BANK-style fields without extra debit/credit/p
  assert.match(ui,/transactionType:r\.transactionType/);
  assert.match(ui,/mode:isBank\?"BANK":"CASH"/);
 });
-test('CASH template has EXACT six columns, ordered',()=>{
+test('Direct transaction template retains six columns; Cashbook template has five without Mode',()=>{
  const ui=source('../../frontend/src/pages/TransactionEntryDialog.jsx');
  const cashTemplate=ui.match(/channel==="cash"\?\[(.*?)\]:\[/s);
  assert.ok(cashTemplate);
  assert.equal(cashTemplate[1],'"Date","Party Name","Remarks","Mode","Debit","Credit"');
  const cashbookTemplate=source('../../frontend/src/pages/CashbookBulkPage.jsx');
- assert.match(cashbookTemplate,/\['Date','Party Name','Remarks','Mode','Debit','Credit'\]/);
+ assert.match(cashbookTemplate,/\['Date','Party Name','Remarks','Debit','Credit'\]/);
 });
 test('From Remarks, unique exact whole-name match auto-fills the correct party ID',()=>{
  assert.equal(detectCashBulkParty({remarks:'CASH paid to Quality Foods - branch 2'},directory)?.id,'QF-1');

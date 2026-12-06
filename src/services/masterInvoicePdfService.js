@@ -68,6 +68,7 @@ export function buildHsnRows(invoice = {}) {
   const items = (invoice.items || []).map((item, index) => ({
     productId: item.productId || `print-${index}`,
     hsnCode: first(item.hsnSnapshot, item.hsnCodeSnapshot, item.hsnCode),
+    priceListDiscountShare: item.priceListDiscountShare,
     gstRate: n(first(item.gstRateSnapshot, item.gstRate)),
     taxable: n(first(item.taxable, item.taxableAmount, n(item.qty) * n(first(item.basicRate, item.rate)))),
   }));
@@ -179,7 +180,7 @@ function drawHeader(doc, ctx, y) {
   if (address) cellText(doc,address,companyX,y+13+nameH,companyW,addressH,{size:7.6,color:"#475569",middle:false});
 
   doc.roundedRect(panelX,y+12,panelW-12,bodyH-23,5).fill("#edf4ff");
-  cellText(doc,ctx.isPerforma ? "PERFORMA INVOICE" : "TAX INVOICE",panelX+6,y+18,panelW-24,20,{size:ctx.isPerforma ? 11 : 15,bold:true,color:"#172b4d",align:"right",middle:false});
+  cellText(doc,ctx.isPerforma ? "PROFORMA INVOICE" : "TAX INVOICE",panelX+6,y+18,panelW-24,20,{size:ctx.isPerforma ? 11 : 15,bold:true,color:"#172b4d",align:"right",middle:false});
   cellText(doc,"INVOICE NUMBER",panelX+6,y+44,panelW-24,12,{size:6.2,bold:true,color:"#64748b",align:"right",middle:false,pad:1});
   cellText(doc,ctx.invoiceNo || "-",panelX+6,y+57,panelW-24,numberH || 16,{size:9,bold:true,color:"#2457a7",align:"right",middle:false,pad:1});
   cellText(doc,`DATE  ${ctx.invoiceDate || "-"}`,panelX+6,y+60+(numberH || 16),panelW-24,16,{size:7.8,bold:true,color:"#334155",align:"right",middle:false,pad:1});
@@ -445,7 +446,7 @@ export async function buildMasterSalesInvoicePdf({ invoice = {}, company = {}, c
   const bookingStation = transport.bookingStationId ? transporter?.stations?.find(row => String(row._id || row.stationId || "") === String(transport.bookingStationId)) : null;
   const isPerforma =
     String(invoice.invoiceType || "").toUpperCase() === "PERFORMA" ||
-    /^Performa\s+Invoice-/i.test(String(invoice.invoiceNo || ""));
+    /^(?:Performa|Proforma)\s+Invoice-/i.test(String(invoice.invoiceNo || ""));
   const ctx = {
     invoice,
     isPerforma,
@@ -461,7 +462,7 @@ export async function buildMasterSalesInvoicePdf({ invoice = {}, company = {}, c
     signature,
     appLogo,
     qrBuffer,
-    invoiceNo: invoice.invoiceNo || "",
+    invoiceNo: String(invoice.invoiceNo || "").replace(/^Performa(?=\s+Invoice-)/i,"Proforma"),
     invoiceDate: dateOnly(invoice.date),
     ewayBill: first(invoice.arn, invoice.ARN),
     eInvoiceStatus: text(eInvoice.status || "NOT_GENERATED").replaceAll("_", " "),
@@ -504,9 +505,9 @@ export async function buildMasterSalesInvoicePdf({ invoice = {}, company = {}, c
         margin: 0,
         autoFirstPage: true,
         info: {
-          Title: ctx.isPerforma ? `Performa Invoice ${ctx.invoiceNo}` : `Invoice ${ctx.invoiceNo}`,
+          Title: ctx.isPerforma ? `Proforma Invoice ${ctx.invoiceNo}` : `Invoice ${ctx.invoiceNo}`,
           Author: ctx.companyName,
-          Subject: ctx.isPerforma ? "Performa Invoice" : "Tax Invoice",
+          Subject: ctx.isPerforma ? "Proforma Invoice" : "Tax Invoice",
         },
       });
       const chunks = [];

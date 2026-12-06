@@ -1,4 +1,8 @@
 import PDFDocument from "pdfkit";
+import { readFileSync } from "node:fs";
+
+// Bundled PNG converted losslessly from the supplied transparent WebP logo.
+const rupioLedgerLogo = readFileSync(new URL("../assets/rupio-ledger-logo.png", import.meta.url));
 
 const ascii = (value) => String(value ?? "")
   .replace(/₹/g, "INR ")
@@ -112,7 +116,7 @@ export function buildSalesInvoicePdf({ invoice, company, customer, delivery } = 
   return buildTextPdf({ title: `TAX INVOICE - ${invoice?.invoiceNo || ""}`, lines: lines.filter(Boolean) });
 }
 
-export async function buildLedgerPdf({ company, customer, financialYear, entries = [], summary = {}, opening = {} } = {}) {
+export async function buildLedgerPdf({ company, companyLogo = null, customer, financialYear, entries = [], summary = {}, opening = {}, challan = false } = {}) {
   const doc = new PDFDocument({ size: "A4", margin: 34, bufferPages: true });
   const chunks = [];
   doc.on("data", (chunk) => chunks.push(chunk));
@@ -124,8 +128,8 @@ export async function buildLedgerPdf({ company, customer, financialYear, entries
   const pageWidth = doc.page.width;
   const margin = 34;
   const usableWidth = pageWidth - margin * 2;
-  const widths = [60, 190, 80, 70, 62, 62];
-  const headers = ["Date", "Particular", "Voucher Type", "Voucher No", "Debit", "Credit"];
+  const widths = challan ? [48,120,68,95,65,65,66] : [60, 190, 80, 70, 62, 62];
+  const headers = ["Date", "Particular", "Voucher Type", "Voucher No", "Debit", "Credit", ...(challan?["Balance"]:[])];
   const fmt = (value) => Number(value || 0).toFixed(2);
   const dateText = (value) => {
     if (!value) return "";
@@ -137,9 +141,26 @@ export async function buildLedgerPdf({ company, customer, financialYear, entries
   const partyName = customer?.localName || customer?.name || "Party";
 
   const drawCenteredHeader = () => {
-    doc.font("Helvetica-Bold").fontSize(7.5).fillColor("#374151")
-      .text("THIS LEDGER IS GENERATED IN RUPIO SOFT", margin, 24, { width: usableWidth, align: "center" });
+    doc.font("Helvetica-Bold").fontSize(7.5).fillColor("#374151");
     let y = 39;
+    if (challan) {
+      // The separate operational challan document keeps its existing header.
+      doc.text("CHALLAN LEDGER - OPERATIONAL SETTLEMENT REGISTER (NOT GENERAL LEDGER)", margin, 24, { width: usableWidth, align: "center" });
+    } else {
+      y = 24;
+      if (companyLogo) {
+        try {
+          const image = doc.openImage(companyLogo);
+          const scale = Math.min(130 / image.width, 52 / image.height);
+          const w = image.width * scale;
+          const h = image.height * scale;
+          doc.image(image, (pageWidth - w) / 2, y, { width: w, height: h });
+          y += h + 5;
+        } catch {
+          // Leave the company name visible if the logo cannot be embedded.
+        }
+      }
+    }
     doc.font("Helvetica-Bold").fontSize(14).fillColor("#111827")
       .text(companyName, margin, y, { width: usableWidth, align: "center" });
     y = doc.y + 3;
@@ -158,7 +179,7 @@ export async function buildLedgerPdf({ company, customer, financialYear, entries
       y = doc.y + 2;
     }
     doc.font("Helvetica-Bold").fontSize(12).fillColor("#111827")
-      .text(`${partyName} - Ledger${financialYear ? ` (${financialYear})` : ""}`, margin, y + 5, { width: usableWidth, align: "center" });
+      .text(`${partyName} - ${challan ? "Challan Ledger" : "Ledger"}${financialYear ? ` (${financialYear})` : ""}`, margin, y + 5, { width: usableWidth, align: "center" });
     return doc.y + 10;
   };
 
@@ -204,6 +225,7 @@ export async function buildLedgerPdf({ company, customer, financialYear, entries
     "",
     summary?.openingDebit ? fmt(summary.openingDebit) : "",
     summary?.openingCredit ? fmt(summary.openingCredit) : "",
+    ...(challan?[`${fmt(summary.openingDebit||summary.openingCredit)} ${summary.openingDebit?"DR":summary.openingCredit?"CR":""}`]:[]),
     { bold: true },
   ]);
   for (const row of entries || []) {
@@ -214,6 +236,7 @@ export async function buildLedgerPdf({ company, customer, financialYear, entries
       row?.voucherNo || row?.transactionId || "",
       Number(row?.debit || 0) ? fmt(row.debit) : "",
       Number(row?.credit || 0) ? fmt(row.credit) : "",
+      ...(challan?[`${fmt(row.runningBalance)} ${row.runningBalanceType||""}`]:[]),
       {},
     ]);
   }
@@ -224,6 +247,7 @@ export async function buildLedgerPdf({ company, customer, financialYear, entries
     "",
     summary?.showOnDebit ? fmt(summary.closingDiff) : "",
     summary?.showOnCredit ? fmt(summary.closingDiff) : "",
+    ...(challan?[`${fmt(summary.actualClosingBalance)} ${summary.actualClosingType||""}`]:[]),
     { bold: true },
   ]);
   rows.push([
@@ -231,24 +255,25 @@ export async function buildLedgerPdf({ company, customer, financialYear, entries
     "Total",
     "",
     "",
-    fmt(summary?.balancedTotal || 0),
-    fmt(summary?.balancedTotal || 0),
+    fmt(challan ? summary.totalDebit : summary?.balancedTotal || 0),
+    fmt(challan ? summary.totalCredit : summary?.balancedTotal || 0),
+    ...(challan?[""]:[]),
     { bold: true },
   ]);
 
   for (const row of rows) {
-    const style = row[6] || {};
+    const style = row[headers.length] || {};
     const h = rowHeightFor(row);
-    if (y + h > doc.page.height - 42) {
+    if (y + h > doc.page.height - (challan ? 42 : 70)) {
       doc.addPage();
       y = 34;
       doc.font("Helvetica-Bold").fontSize(9).fillColor("#374151")
-        .text(`${partyName} - Ledger (${financialYear || ""})`, margin, y, { width: usableWidth, align: "center" });
+        .text(`${partyName} - ${challan ? "Challan Ledger" : "Ledger"} (${financialYear || ""})`, margin, y, { width: usableWidth, align: "center" });
       y = doc.y + 8;
       y = drawTableHeader(y);
     }
     let x = margin;
-    for (let i = 0; i < 6; i += 1) {
+    for (let i = 0; i < headers.length; i += 1) {
       drawCell(row[i], x, y, widths[i], h, {
         bold: style.bold,
         align: i >= 4 ? "right" : i === 0 || i === 2 || i === 3 ? "center" : "left",
@@ -259,13 +284,37 @@ export async function buildLedgerPdf({ company, customer, financialYear, entries
   }
 
   doc.font("Helvetica").fontSize(7.5).fillColor("#6B7280")
-    .text(`Closing: INR ${fmt(summary?.actualClosingBalance || 0)} ${summary?.actualClosingType || "DR"}`, margin, y + 8, { width: usableWidth, align: "right" });
+    .text(`Closing: INR ${fmt(summary?.actualClosingBalance || 0)} ${summary?.actualClosingType || (challan ? "" : "DR")}`, margin, y + 8, { width: usableWidth, align: "right" });
 
   const pages = doc.bufferedPageRange();
   for (let i = 0; i < pages.count; i += 1) {
     doc.switchToPage(pages.start + i);
-    doc.font("Helvetica").fontSize(7).fillColor("#9CA3AF")
-      .text(`Page ${i + 1} of ${pages.count}`, margin, doc.page.height - 24, { width: usableWidth, align: "center" });
+    const bottomMargin = doc.page.margins.bottom;
+    doc.page.margins.bottom = 0;
+    try {
+      doc.font("Helvetica").fontSize(7).fillColor("#9CA3AF")
+        .text(`Page ${i + 1} of ${pages.count}`, margin, doc.page.height - (challan ? 24 : 35), { width: usableWidth, align: "center" });
+      if (!challan) {
+        doc.font("Helvetica-Bold").fontSize(7.5).fillColor("#374151");
+        const leftText = "THIS LEDGER IS GENERATED IN";
+        const rightText = "SOFT";
+        const logoHeight = 17;
+        const logo = doc.openImage(rupioLedgerLogo);
+        const logoWidth = logoHeight * logo.width / logo.height;
+        const gap = 4;
+        const leftWidth = doc.widthOfString(leftText);
+        const rightWidth = doc.widthOfString(rightText);
+        const totalWidth = leftWidth + gap + logoWidth + gap + rightWidth;
+        const x = (pageWidth - totalWidth) / 2;
+        const top = doc.page.height - logoHeight - 6;
+        const textY = top + (logoHeight - doc.currentLineHeight()) / 2;
+        doc.text(leftText, x, textY, { lineBreak: false });
+        doc.image(logo, x + leftWidth + gap, top, { width: logoWidth, height: logoHeight });
+        doc.text(rightText, x + leftWidth + gap + logoWidth + gap, textY, { lineBreak: false });
+      }
+    } finally {
+      doc.page.margins.bottom = bottomMargin;
+    }
   }
 
   doc.end();

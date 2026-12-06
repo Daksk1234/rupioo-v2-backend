@@ -1,6 +1,11 @@
+import { invoiceQueueFilter } from "../services/orderInvoiceVisibility.js";
+import { requireBookDate } from "../utils/bookDate.js";
+import {loadFinancialPartyUsers,partyUserFilter} from "../services/financialPartyMaster.js";
+import {salesPriceListDiscounts} from "../services/salesPriceListDiscounts.js";
+import {monthlyProductAchievements} from "../services/productTargetDiscountService.js";
 import {minimumBasicSalePrice,PROTECTED_PRICING_STYLE} from "../services/protectedPriceSetup.js";
 import {invoiceChargeOptions} from "../services/invoiceChargeOptions.js";
-import {applySavedCommonPrices} from "../services/commonPricingDiscounts.js";
+import {applySavedCommonPrices,commonPricingContext} from "../services/commonPricingDiscounts.js";
 import {hsnRecordsForCodes,hsnRateOnDate} from "../services/hsnRateHistory.js";
 import { buildInvoiceTaxSummary, calculateInvoiceLine, allocateMoney, savedInvoiceBasicRate } from "../services/invoiceMath.js";
 import {releasePromotionRewards} from "../services/promotionRewardService.js";
@@ -118,6 +123,7 @@ router.use((req, res, next) => {
   return fail(res, "DMS access required", 403);
 });
 router.use("/personal-finance", personalFinanceRoutes);
+
 
 // Compatibility aliases for statutory document-number previews.
 // These routes intentionally live in the always-mounted transactions router as
@@ -517,25 +523,26 @@ const voucherPartyId = (type, rawId) => type === "CUSTOMER" ? String(rawId) : `$
 router.get("/voucher-party-options", async (req, res) => {
   try {
     const tenantKey = req.auth.tenantKey;
+    res.set("Cache-Control", "no-store");
     const includeSystemCash = req.query.includeSystemCash === "1";
     const [customers, users, transporters, cashParty] = await Promise.all([
       CustomerLink.find({tenantKey,status:"ACTIVE",systemKey:{$ne:"CASH"},"accountingProfile.systemAccountCode":{$ne:"SYS_CASH"}}).select("globalCustomerId localName displayIdentifier partyType").lean(),
-      User.find({tenantKey,status:"ACTIVE",systemManaged:{$ne:true}}).select("_id name employeeId role ledgerNodeKind parentLedgerAccountId tallyAccountTypeName tallyAccountTypeCode").lean(),
+      loadFinancialPartyUsers(tenantKey,"_id name employeeId role ledgerNodeKind parentLedgerAccountId tallyAccountTypeName tallyAccountTypeCode accountingMappings",{includeGroups:true}),
       Transporter.find({tenantKey,status:"ACTIVE"}).select("_id name gstin pan").lean(),
-      // Only the Bank/Cash Create Transaction form requests this option.
+      // Bank/Cash forms and book selectors request this option.
       // Use the existing tenant-specific locked CASH customer record; its
       // matching ledger-user record is deliberately not a second option.
-      includeSystemCash ? CustomerLink.findOne({tenantKey,status:"ACTIVE",systemKey:"CASH",systemManaged:true,"accountingProfile.systemAccountCode":"SYS_CASH"}).select("globalCustomerId").lean() : null,
+      includeSystemCash ? CustomerLink.findOne({tenantKey,systemKey:"CASH"}).select("globalCustomerId").lean() : null,
     ]);
     const userById = new Map(users.map(x=>[String(x._id),x]));
     const items = [
-      ...(cashParty?.globalCustomerId ? [{type:"CASH_ACCOUNT",id:cashParty.globalCustomerId,name:"CASH",identifier:"CASH",subtype:"System cash account",systemManaged:true,accountCode:"SYS_CASH"}] : []),
+      ...(includeSystemCash ? [{type:"CASH_ACCOUNT",id:cashParty?.globalCustomerId||"CASH:COMPANY",name:"CASH",identifier:"CASH",subtype:"System cash account",systemManaged:true,accountCode:"SYS_CASH"}] : []),
       ...customers.map(x=>({type:"CUSTOMER",id:x.globalCustomerId,name:x.localName||x.displayIdentifier||"",identifier:x.displayIdentifier||"",subtype:x.partyType||""})),
-      ...users.filter(x=>x.ledgerNodeKind!=="GROUP").map(x=>{
+      ...users.filter(x=>String(x.ledgerNodeKind||"LEDGER").toUpperCase()!=="GROUP").map(x=>{
         const labels=[],seen=new Set();let parent=userById.get(String(x.parentLedgerAccountId||""));
         while(parent&&!seen.has(String(parent._id))){seen.add(String(parent._id));labels.unshift(parent.name);parent=userById.get(String(parent.parentLedgerAccountId||""));}
         const accountPath=[x.tallyAccountTypeName||x.tallyAccountTypeCode,...labels].filter(Boolean).join(" > ");
-        return {type:"USER",id:voucherPartyId("USER",x._id),name:x.name||"",identifier:x.employeeId||String(x._id),subtype:accountPath||x.role||"",accountPath};
+        return {type:"USER",id:voucherPartyId("USER",x._id),name:x.name||"",identifier:x.employeeId||String(x._id),subtype:accountPath||x.role||"",accountPath,ledgerAccount:x.role==="LEDGER_ACCOUNT"};
       }),
       ...transporters.map(x=>({type:"TRANSPORTER",id:voucherPartyId("TRANSPORTER",x._id),name:x.name||"",identifier:x.gstin||x.pan||String(x._id),subtype:""})),
     ].filter(x=>x.id&&x.name).sort((a,b)=>a.name.localeCompare(b.name,"en",{sensitivity:"base"}));
@@ -566,13 +573,13 @@ async function resolveVoucherPostingParty(tenantKey, rawReference, rawType = "")
     candidates.push(...rows.map(x=>({type:"CUSTOMER",id:x.globalCustomerId,name:x.localName||x.displayIdentifier||"",accountCode:partyAccountCodeOf(x),ledgerId:""})));
   }
   if (allowed("USER")) {
-    const filter={tenantKey,status:"ACTIVE",systemManaged:{$ne:true},ledgerNodeKind:{$ne:"GROUP"},$or:[{name:voucherNameRx(reference)}]};
+    const filter={tenantKey,$and:[partyUserFilter],$or:[{name:voucherNameRx(reference)}]};
     if (isObjectIdText(strippedUser))filter.$or.push({_id:strippedUser});
     const rows=await User.find(filter).limit(3).lean();
     for (const x of rows) {
       const ledger=await CompanyLedger.findOne({tenantKey,ownerType:"USER",ownerId:String(x._id),status:"ACTIVE"}).sort({updatedAt:-1}).lean();
       const mapping=(x.accountingMappings||[]).find(m=>upper(m.status||"ACTIVE")==="ACTIVE"&&m.systemAccountCode);
-      candidates.push({type:"USER",id:voucherPartyId("USER",x._id),name:x.name,accountCode:ledger?.systemAccountCode||mapping?.systemAccountCode||"SYS_SUSPENSE",ledgerId:ledger?.ledgerId||""});
+      candidates.push({type:"USER",id:voucherPartyId("USER",x._id),name:x.name,accountCode:ledger?.systemAccountCode||mapping?.systemAccountCode||x.tallyAccountTypeCode||"SYS_SUSPENSE",ledgerId:ledger?.ledgerId||""});
     }
   }
   if (allowed("TRANSPORTER")) {
@@ -1343,14 +1350,14 @@ async function salesInvoiceSeriesFinancialYears(
   return years;
 }
 
-const PERFORMA_INVOICE_PREFIX = "Performa Invoice-";
+const PERFORMA_INVOICE_PREFIX = "Proforma Invoice-";
 
 function normalizedSalesInvoiceType(value) {
-  return upper(value) === "PERFORMA" ? "PERFORMA" : "INVOICE";
+  return ["PERFORMA","PROFORMA"].includes(upper(value)) ? "PERFORMA" : "INVOICE";
 }
 
 function performaInvoiceSerialInfo(value) {
-  const match = cleanText(value).match(/^Performa\s+Invoice-(\d+)$/i);
+  const match = cleanText(value).match(/^(?:Performa|Proforma)\s+Invoice-(\d+)$/i);
   if (!match) return null;
   const serial = Number(match[1]);
   return Number.isFinite(serial) && serial >= 1
@@ -1371,8 +1378,8 @@ async function maxKnownPerformaSerial(tenantKey, requestedFinancialYear = "") {
         tenantKey,
         $or: [
           { invoiceType: "PERFORMA" },
-          { invoiceNo: /^Performa\s+Invoice-\d+$/i },
-          { sourcePerformaNo: /^Performa\s+Invoice-\d+$/i },
+          { invoiceNo: /^(?:Performa|Proforma)\s+Invoice-\d+$/i },
+          { sourcePerformaNo: /^(?:Performa|Proforma)\s+Invoice-\d+$/i },
         ],
       })
         .select("invoiceNo sourcePerformaNo performaSerial")
@@ -1456,7 +1463,7 @@ async function performaInvoiceSeries(
   }
 
   throw Object.assign(
-    new Error("Could not allocate the next Performa Invoice number. Retry once."),
+    new Error("Could not allocate the next Proforma Invoice number. Retry once."),
     { statusCode: 409 },
   );
 }
@@ -1687,6 +1694,7 @@ export async function calculateSalesInvoice({
   auth,
   body,
   existingInvoice = null,
+  orderQuote = false,
 }) {
   if(body.cashDiscountVerificationId)throw Object.assign(new Error("Invoice discount payment verification has been removed"),{statusCode:410});
   const tenantKey = auth.tenantKey,
@@ -1762,24 +1770,16 @@ export async function calculateSalesInvoice({
     : null;
   if (orderBillingId && !sourceOrderForWarehouse)
     throw Object.assign(new Error("Order not found for warehouse auto-assignment"),{statusCode:404});
-  const warehouseId = orderBillingId
-    ? cleanText(sourceOrderForWarehouse.mainWarehouseId || sourceOrderForWarehouse.warehouseId)
-    : cleanText(body.warehouseId || existingInvoice?.warehouseId);
-  if (!warehouseId)
-    throw Object.assign(new Error("Warehouse is mandatory for Sales Invoice"), {
-      statusCode: 400,
-    });
-  const warehouse = await GenericRecord.findOne({
-    _id: warehouseId,
-    tenantKey,
-    app: "dms",
-    resource: "warehouses",
-    status: "ACTIVE",
-  }).lean();
-  if (!warehouse)
-    throw Object.assign(new Error("Select a valid active warehouse"), {
-      statusCode: 400,
-    });
+  // Order dispatch keeps its designated main warehouse. Direct invoice rows
+  // are routed by the product master, not by a client-selected warehouse.
+  let warehouseId = orderBillingId ? cleanText(sourceOrderForWarehouse.mainWarehouseId || sourceOrderForWarehouse.warehouseId) : "";
+  let warehouse = { title: "MULTIPLE WAREHOUSES" };
+  const isProforma = normalizedSalesInvoiceType(body.invoiceType || existingInvoice?.invoiceType) === "PERFORMA";
+  const activeWarehouses = new Map((await GenericRecord.find({tenantKey, app:"dms",resource:"warehouses",status:"ACTIVE"}).lean()).map(w=>[String(w._id),w]));
+  if (orderBillingId) {
+    warehouse = activeWarehouses.get(warehouseId);
+    if (!warehouse) throw Object.assign(new Error("Order main warehouse is not active"),{statusCode:400});
+  }
 
   const requested = Array.isArray(body.items) ? body.items : [];
   if (!requested.length)
@@ -1796,6 +1796,18 @@ export async function calculateSalesInvoice({
   });
   if(!isQuickEntryImport&&!existingInvoice&&firm.company?.commonPricingDiscounts?.reserves)products=await applySavedCommonPrices(products,tenantKey,{company:firm.company});
   const pm = new Map(products.map((p) => [String(p._id), p]));
+  const itemWarehouses = new Map();
+  for (const p of products) {
+    const id = orderBillingId ? warehouseId : cleanText(p.warehouseId);
+    const w = activeWarehouses.get(id);
+    if (!w && !isProforma && !isQuickEntryImport) throw Object.assign(new Error(`Assign an active warehouse to ${p.name}`),{statusCode:400});
+    itemWarehouses.set(String(p._id), {id, name:w?.title || w?.reference || ""});
+  }
+  if (!orderBillingId) {
+    const ids = [...new Set([...itemWarehouses.values()].map(w=>w.id).filter(Boolean))];
+    if (ids.length === 1) { warehouseId=ids[0]; warehouse=activeWarehouses.get(warehouseId)||{title:""}; }
+  }
+
   const hsnRates=await hsnRecordsForCodes([...products.map(product=>product.hsnCode),...requested.map(row=>row.hsnCode)]);
   const packingCodes = Array.from(
     new Set(products.map((p) => upper(p.packingUnit)).filter(Boolean)),
@@ -1855,7 +1867,8 @@ export async function calculateSalesInvoice({
       Number(p.currentStock || 0) + Number(oldQty.get(String(p._id)) || 0);
     if (
       available < qty &&
-      !orderBillingId &&
+      !isProforma &&
+      !orderBillingId && !orderQuote &&
       !(body.allowNegativeStock === true || isQuickEntryImport)
     )
       throw Object.assign(
@@ -1887,6 +1900,8 @@ export async function calculateSalesInvoice({
     grossProfit += round2((effectiveRate - purchaseCost) * qty);
     items.push({
       productId: String(p._id),
+      warehouseId: itemWarehouses.get(String(p._id))?.id || "",
+      warehouseNameSnapshot: itemWarehouses.get(String(p._id))?.name || "",
       sku: p.sku,
       nameSnapshot: p.name,
       hsnSnapshot: p.hsnCode,
@@ -1925,16 +1940,30 @@ export async function calculateSalesInvoice({
     });
   }
   lineSubtotal = round2(lineSubtotal);
-  const billDiscount = 0;
+  const options = invoiceChargeOptions(body.chargeOptions ?? (existingInvoice?.appliedVariableDiscounts?.some(d=>["INVOICE","PRODUCT"].includes(d.scope)) ? existingInvoice.chargeOptions : {}));
+  const selected = isQuickEntryImport ? {} : options;
+  const achievements = selected.monthlyDiscount ? await monthlyProductAchievements({tenantKey,financialYear,customerGlobalId:customer.globalCustomerId,date,excludeInvoiceId:existingInvoice?._id}) : {};
+  const discountContext = selected.cd||selected.quantityDiscount||selected.monthlyDiscount ? await commonPricingContext(tenantKey,{company:firm.company}) : null;
+  const discountProducts = discountContext ? products.map(p=>({_id:p._id,priceListSettings:{discountReserves:discountContext.reserves}})) : products;
+  const discounts = salesPriceListDiscounts(items, discountProducts, selected, achievements);
+  if(discounts.invalid)throw Object.assign(new Error("Combined discounts exceed a product's basic total"),{statusCode:400});
+  const billDiscount = discounts.total;
   const otherCharges = Number(body.otherCharges || 0);
-  const billTax = billLevelTaxSummary(items, 0, otherCharges);
+  items.forEach((item,index)=>{
+    if(billDiscount>0){const d=discounts.lines[index];item.priceListDiscountShare=d.discount;item.priceListDiscount=d;item.billDiscountShare=d.discount;item.netTaxable=round2(item.taxable-d.discount);item.netRate=item.netTaxable/item.qty;}
+  });
+  const billTax = billLevelTaxSummary(items, billDiscount, otherCharges);
   allocatePurchaseTax(items, billTax, gstType);
+  if(billDiscount>0){
+    grossProfit=round2(grossProfit-billDiscount);
+    items.forEach(item=>{item.tax=item.netTax;item.lineTotal=round2(item.netTaxable+item.netTax);const cost=Number(item.landedCostSnapshot||0);item.profitPct=cost>0?round2((item.netRate-cost)/cost*100):0;item.marginColor=item.netRate<cost?"RED":"GREEN";});
+  }
 
   // Validate the entered billing rate against purchase cost and minimum profit.
   const belowPurchase = [];
   for (const item of items) {
     const finalBillingRate = round2(
-      Number(item.effectiveRate || 0),
+      Number(item.netRate ?? item.effectiveRate ?? 0),
     );
     const purchaseCost = Number(item.landedCostSnapshot || 0);
     const product=pm.get(String(item.productId));
@@ -1942,7 +1971,7 @@ export async function calculateSalesInvoice({
       const landed=Number(product.landedCost)>0?Number(product.landedCost):purchaseCost||Number(product.priceListSettings.landedCostSnapshot)||0;
       if(product.priceListSettings.commonDiscounts&&!(landed>0))throw Object.assign(new Error(`${item.nameSnapshot}: set a landed cost before billing with common pricing.`),{statusCode:409});
       const minimum=minimumBasicSalePrice(landed,Math.max(3,Number(product.minimumProfitPct)||3));
-      if(Number(item.effectiveRate)+1e-8<minimum)throw Object.assign(new Error(`${item.nameSnapshot}: billing must be at least ${minimum.toFixed(2)} (landed cost + minimum profit). Increase the billing price.`),{statusCode:409});
+      if(Number(item.netRate ?? item.effectiveRate)+1e-8<minimum)throw Object.assign(new Error(`${item.nameSnapshot}: billing must be at least ${minimum.toFixed(2)} (landed cost + minimum profit). Increase the billing price.`),{statusCode:409});
     }
     if (purchaseCost > 0 && finalBillingRate + 0.005 < purchaseCost) {
       belowPurchase.push({
@@ -1975,7 +2004,7 @@ export async function calculateSalesInvoice({
   // Never evaluate current receivable/ledger balance or credit limit while
   // reconstructing historical sales. Receipts/payments/openings may not exist yet.
   if (
-    !isQuickEntryImport &&
+    !isQuickEntryImport && !orderQuote &&
     customer.paymentType === "CREDIT" &&
     customer.creditLimit > 0 &&
     !body.creditOverrideApproved
@@ -2012,9 +2041,9 @@ export async function calculateSalesInvoice({
     warehouseId,
     items,
     lineSubtotal,
-    chargeOptions: invoiceChargeOptions(body.chargeOptions ?? existingInvoice?.chargeOptions),
+    chargeOptions: options,
     adjustments: normalizedPurchaseAdjustments(body.adjustments).filter(row => row.type === "Charges"),
-    billDiscount,manualBillDiscount:0,variableDiscountTotal:0,appliedVariableDiscounts:[],
+    billDiscount,manualBillDiscount:0,variableDiscountTotal:billDiscount,appliedVariableDiscounts:[ ["CASH","Cash discount",discounts.cash,selected.cd], ["QUANTITY","Quantity discount",discounts.quantity,selected.quantityDiscount], ["MONTHLY","Monthly target discount",discounts.monthly,selected.monthlyDiscount] ].filter(row=>row[3]).map(([code,name,amount])=>({code,name,amount,scope:code==="MONTHLY"?"PRODUCT":"INVOICE"})),
     taxTotal,
     grossProfit,
     taxableTotal,
@@ -2297,6 +2326,9 @@ router.get("/sales-invoices", async (req, res) => {
     { tenantKey: req.auth.tenantKey, financialYear },
     req.auth,
   ), invoiceType);
+  if (invoiceType === "INVOICE" && ["FINAL", "ORDER"].includes(upper(req.query.invoiceQueue))) {
+    filter.$and = [...(filter.$and || []), invoiceQueueFilter(upper(req.query.invoiceQueue))];
+  }
   if (req.query.customerGlobalId)
     filter.customerGlobalId = cleanText(req.query.customerGlobalId);
   if (req.query.includeDeleted !== "true")
@@ -2387,7 +2419,7 @@ router.put(
         financialYear,
         status: { $nin: ["DELETED", "CANCELLED"] },
       });
-      if (!invoice) return fail(res, "Sales invoice not found", 404);
+      if (!invoice || normalizedSalesInvoiceType(invoice.invoiceType) === "PERFORMA") return fail(res, "Sales invoice not found", 404);
 
       if (req.auth.role !== "MASTER" && req.auth.role !== "SUPERADMIN") {
         if (
@@ -2553,7 +2585,7 @@ router.post("/sales-invoices", async (req, res) => {
     if (invoiceType === "PERFORMA" && requestedSourceOrderId) {
       return fail(
         res,
-        "A Sales Order can only generate an actual Invoice. Create a Performa as a direct document instead.",
+        "A Sales Order can only generate an actual Invoice. Create a Proforma as a direct document instead.",
         409,
       );
     }
@@ -2690,7 +2722,7 @@ router.post("/sales-invoices", async (req, res) => {
       return fail(
         res,
         invoiceType === "PERFORMA"
-          ? `Performa invoice ${series.invoiceNo} already exists. Retry once to allocate the next number.`
+          ? `Proforma invoice ${series.invoiceNo} already exists. Retry once to allocate the next number.`
           : preserveRequestedInvoiceNo || manualInvoiceNo
           ? `Sales invoice ${series.invoiceNo} already exists in FY ${calc.financialYear}`
           : "Generated invoice number already exists. Update the series in Super Admin Profile.",
@@ -2735,14 +2767,14 @@ router.post("/sales-invoices", async (req, res) => {
           409,
         );
       sourceOrderItemMap = new Map(
-        (sourceOrder.items || []).map((x) => [String(x.productId), x]),
+        (sourceOrder.items || []).filter(x=>Number(x.packedQty||0)>0).map((x) => [String(x.productId), x]),
       );
       // Order Desk produces one complete invoice, not a partial or duplicate bill.
       if(new Set(calc.items.map(x=>String(x.productId))).size!==calc.items.length)
         return fail(res,"Order invoice cannot contain duplicate product lines",409);
       if(calc.items.length!==sourceOrderItemMap.size)
         return fail(res,"Invoice must contain every packed product in the Sales Order",409);
-      if((sourceOrder.items||[]).some(x=>Number(x.invoicedQty||0)>0))
+      if(sourceOrder.invoice?.invoiceId || (sourceOrder.invoices||[]).some(x=>x.invoiceId) || (sourceOrder.items||[]).some(x=>Number(x.invoicedQty||0)>0))
         return fail(res,"This order is already invoiced; duplicate invoicing is not allowed",409);
       for (const it of calc.items) {
         const oi = sourceOrderItemMap.get(String(it.productId));
@@ -2822,13 +2854,12 @@ router.post("/sales-invoices", async (req, res) => {
       warehouseNameSnapshot:
         calc.warehouse.title || calc.warehouse.reference || "",
       assignedTo: req.body.assignedTo || "",
-      // Order Desk posting creates a normal POSTED sales invoice. The linked
-      // Sales Order separately moves to INVOICED; delivery is completed later
-      // from the existing Mark Delivered action on the Sales Invoice page.
+      // Preserve the accounting posting, but keep this invoice in the Order
+      // Invoice queue until the linked order delivery workflow is completed.
       workflowStatus:
         invoiceType === "PERFORMA"
           ? "PERFORMA"
-          : req.body.workflowStatus || "POSTED",
+          : sourceOrder ? "INVOICED" : req.body.workflowStatus || "POSTED",
       releasedToWarehouseAt:
         invoiceType === "INVOICE" && req.body.workflowStatus === "RELEASED_TO_WAREHOUSE"
           ? new Date()
@@ -2839,13 +2870,13 @@ router.post("/sales-invoices", async (req, res) => {
     });
 
 
-    // Performa invoices are intentionally non-posting documents: no stock
+    // Proforma invoices are intentionally non-posting documents: no stock
     // movement, no ledger/customer receivable, no order lifecycle movement.
     if (invoiceType === "PERFORMA") {
       return ok(
         res,
         salesInvoiceForAuth(invoice, req.auth),
-        `Performa invoice ${invoice.invoiceNo} created`,
+        `Proforma invoice ${invoice.invoiceNo} created`,
         201,
       );
     }
@@ -2862,7 +2893,7 @@ router.post("/sales-invoices", async (req, res) => {
         await Product.updateOne({ _id: it.productId, tenantKey: calc.tenantKey }, { $inc: { currentStock: -it.qty } });
         await StockMovement.create({
           tenantKey: calc.tenantKey, financialYear: calc.financialYear, date: calc.date,
-          productId: it.productId, warehouseId: calc.warehouseId, type: "SALE",
+          productId: it.productId, warehouseId: it.warehouseId || calc.warehouseId, type: "SALE",
           qtyIn: 0, qtyOut: it.qty, landedCost: it.landedCostSnapshot,
           referenceId: series.invoiceNo,
         });
@@ -2973,10 +3004,12 @@ router.put("/sales-invoices/:id", requireObjectIdParam, async (req, res) => {
     return fail(
       res,
       requestedInvoiceType === "PERFORMA"
-        ? "Active Performa invoice not found"
+        ? "Active Proforma invoice not found"
         : "Posted sales invoice not found",
       404,
     );
+
+  if(existing.sourceOrderId || existing.billingMode === "ORDER") return fail(res,"Order-linked invoice changes must use the order workflow",409);
 
   // A Performa is editable but deliberately non-posting. Do not reverse or
   // re-post stock/accounting while its commercial details are being changed.
@@ -2989,7 +3022,7 @@ router.put("/sales-invoices/:id", requireObjectIdParam, async (req, res) => {
       if (calc.financialYear !== financialYear)
         return fail(
           res,
-          `The selected date belongs to FY ${calc.financialYear}. An existing Performa cannot be moved across financial-year databases. Delete/recreate it with the new date.`,
+          `The selected date belongs to FY ${calc.financialYear}. An existing Proforma cannot be moved across financial-year databases. Delete/recreate it with the new date.`,
           409,
         );
 
@@ -3041,7 +3074,7 @@ router.put("/sales-invoices/:id", requireObjectIdParam, async (req, res) => {
       return ok(
         res,
         salesInvoiceForAuth(existing, req.auth),
-        `Performa invoice ${existing.invoiceNo} updated`,
+        `Proforma invoice ${existing.invoiceNo} updated`,
       );
     } catch (e) {
       return fail(res, e.message, e.statusCode || 400, e.details);
@@ -3127,7 +3160,7 @@ router.put("/sales-invoices/:id", requireObjectIdParam, async (req, res) => {
         financialYear,
         date: new Date(),
         productId: String(it.productId),
-        warehouseId: existing.warehouseId || "",
+        warehouseId: it.warehouseId || existing.warehouseId || "",
         type: "SALE_EDIT_REVERSAL",
         qtyIn: Number(it.qty || 0),
         qtyOut: 0,
@@ -3191,7 +3224,7 @@ router.put("/sales-invoices/:id", requireObjectIdParam, async (req, res) => {
         financialYear,
         date: calc.date,
         productId: it.productId,
-        warehouseId: calc.warehouseId,
+        warehouseId: it.warehouseId || calc.warehouseId,
         type: "SALE",
         qtyIn: 0,
         qtyOut: it.qty,
@@ -3259,10 +3292,10 @@ router.post(
         if (previous?.status === "CONVERTED")
           return fail(
             res,
-            `This Performa is already converted to Invoice ${previous.convertedInvoiceNo || ""}`.trim(),
+            `This Proforma is already converted to Invoice ${previous.convertedInvoiceNo || ""}`.trim(),
             409,
           );
-        return fail(res, "Active Performa invoice not found", 404);
+        return fail(res, "Active Proforma invoice not found", 404);
       }
 
       const invoiceDate =
@@ -3279,7 +3312,7 @@ router.post(
         };
       });
       const calcBody = {
-        chargeOptions: invoiceChargeOptions(performa.chargeOptions),
+        chargeOptions: invoiceChargeOptions(performa.appliedVariableDiscounts?.some(d=>["INVOICE","PRODUCT"].includes(d.scope)) ? performa.chargeOptions : {}),
         date: invoiceDate,
         customerGlobalId: performa.customerGlobalId,
         warehouseId: performa.warehouseId,
@@ -3398,7 +3431,7 @@ router.post(
           financialYear: calc.financialYear,
           date: calc.date,
           productId: it.productId,
-          warehouseId: calc.warehouseId,
+          warehouseId: it.warehouseId || calc.warehouseId,
           type: "SALE",
           qtyIn: 0,
           qtyOut: Number(it.qty || 0),
@@ -3432,7 +3465,7 @@ router.post(
             tenantKey: req.auth.tenantKey,
             financialYear: createdInvoice.financialYear,
             transactionId: createdInvoice.invoiceNo,
-            reason: "Performa conversion rolled back",
+            reason: "Proforma conversion rolled back",
           });
         } catch {}
         try {
@@ -3488,6 +3521,8 @@ router.delete("/sales-invoices/:id", requireObjectIdParam, async (req, res) => {
   });
   if (!invoice) return fail(res, "Sales invoice not found", 404);
 
+  if(invoice.sourceOrderId || invoice.billingMode === "ORDER") return fail(res,"Use order cancellation/credit note to reverse an order-linked invoice",409);
+
   // Performa rows never post stock or accounting, so a hard delete only needs
   // to remove the source document. A converted actual Invoice is a separate row.
   if (normalizedSalesInvoiceType(invoice.invoiceType) === "PERFORMA") {
@@ -3501,7 +3536,7 @@ router.delete("/sales-invoices/:id", requireObjectIdParam, async (req, res) => {
     return ok(
       res,
       { _id: id, invoiceNo, deleted: true, hardDeleted: true },
-      `Performa invoice ${invoiceNo} permanently deleted from database`,
+      `Proforma invoice ${invoiceNo} permanently deleted from database`,
     );
   }
 
@@ -3562,7 +3597,7 @@ router.delete("/sales-invoices/:id", requireObjectIdParam, async (req, res) => {
       financialYear,
       date: new Date(),
       productId: String(it.productId),
-      warehouseId: invoice.warehouseId || "",
+      warehouseId: it.warehouseId || invoice.warehouseId || "",
       type: "SALE_DELETE_REVERSAL",
       qtyIn: Number(it.qty || 0),
       qtyOut: 0,
@@ -3992,7 +4027,7 @@ router.post(
         financialYear,
         status: { $ne: "DELETED" },
       });
-      if (!invoice) return fail(res, "Sales invoice not found", 404);
+      if (!invoice || normalizedSalesInvoiceType(invoice.invoiceType) === "PERFORMA") return fail(res, "Sales invoice not found", 404);
       const customer = await CustomerLink.findOne({
         tenantKey: req.auth.tenantKey,
         globalCustomerId: invoice.customerGlobalId,
@@ -4039,7 +4074,7 @@ router.post(
       tenantKey: req.auth.tenantKey,
       financialYear,
     });
-    if (!invoice) return fail(res, "Sales invoice not found", 404);
+    if (!invoice || normalizedSalesInvoiceType(invoice.invoiceType) === "PERFORMA") return fail(res, "Sales invoice not found", 404);
     if (req.auth.role !== "MASTER" && req.auth.role !== "SUPERADMIN") {
       if (
         req.auth.dataScope === "WAREHOUSE" &&
@@ -4362,7 +4397,8 @@ export async function calculatePurchaseInvoice({ auth, body }) {
     const { effectiveRate, taxable, tax } = calculateInvoiceLine({ qty, rate, discountPct, gstRate });
     if (!Number.isFinite(gstRate) || gstRate<0 || gstRate>100) throw Object.assign(new Error(`Invalid GST rate for ${p.name}`),{statusCode:400});
     if (row.landedRateOverride != null && row.landedRateOverride !== "" && (!Number.isFinite(Number(row.landedRateOverride)) || Number(row.landedRateOverride)<0)) throw Object.assign(new Error(`Invalid landed price for ${p.name}`),{statusCode:400});
-    if (row.warehouseId && !await GenericRecord.exists({_id:row.warehouseId,tenantKey,app:"dms",resource:"warehouses",status:"ACTIVE"})) throw Object.assign(new Error(`Warehouse is not available for ${p.name}`),{statusCode:400});
+    const purchaseWarehouseId = cleanText(row.warehouseId || p.warehouseId || "");
+    if (purchaseWarehouseId && !await GenericRecord.exists({_id:purchaseWarehouseId,tenantKey,app:"dms",resource:"warehouses",status:"ACTIVE"})) throw Object.assign(new Error(`Warehouse is not available for ${p.name}`),{statusCode:400});
 
     // On edit, preserve the exact invoice snapshots shown to the user instead of
     // silently replacing them with today's Product master values. New invoices
@@ -4383,7 +4419,7 @@ export async function calculatePurchaseInvoice({ auth, body }) {
       sku: cleanText(row.sku || p.sku || ""),
       nameSnapshot: cleanText(row.productName || row.nameSnapshot || p.name || "") || p.name,
       hsnSnapshot: cleanText(row.hsnCode || row.hsnSnapshot || p.hsnCode || ""),
-      warehouseId: cleanText(row.warehouseId ?? p.warehouseId ?? ""),
+      warehouseId: purchaseWarehouseId,
       warehouseNameSnapshot: cleanText(row.warehouseName || ""),
       ...(row.landedRateOverride != null && row.landedRateOverride !== "" ? {landedRateOverride:Math.max(0,Number(row.landedRateOverride))} : {}),
       qty,
@@ -5077,8 +5113,7 @@ router.post('/book-corrections',async(req,res)=>{
  const book=upper(req.body?.book),sourceKey=cleanText(req.body?.sourceKey);
  if(!['BANK','CASH'].includes(book)||!sourceKey||sourceKey.length>160)
    return fail(res,'Choose an actual BANK or CASH transaction row',400);
- const reason=cleanText(req.body?.reason);
- if(reason.length<5)return fail(res,'A correction reason of at least five characters is required for audit',400);
+ const reason=cleanText(req.body?.reason)|| (req.body?.deleted?'Book entry deleted':'Book entry updated');
  let session;
  try{
    const tenantKey=req.auth.tenantKey;
@@ -5092,8 +5127,8 @@ router.post('/book-corrections',async(req,res)=>{
      debit:req.body.debit,credit:req.body.credit,remarks:req.body.remarks,
      partyName:req.body.partyName,deleted:req.body.deleted,
    },financialYear);
-   const {LedgerEntry,BookCorrection,BookCorrectionAudit}=financialModels(tenantKey,financialYear);
-   await Promise.all([BookCorrection.init(),BookCorrectionAudit.init()]);
+   const {LedgerEntry,BookCorrection}=financialModels(tenantKey,financialYear);
+   await BookCorrection.init();
    const previous=await BookCorrection.findOne({tenantKey,financialYear,book,sourceKey}).lean();
    if(req.body.version && previous && new Date(previous.updatedAt).getTime()!==new Date(req.body.version).getTime())
      return fail(res,'Another Superadmin changed this row. Refresh before editing.',409);
@@ -5161,10 +5196,6 @@ router.post('/book-corrections',async(req,res)=>{
        const update=await BookCorrection.updateOne({_id:currentCorrection._id,updatedAt:currentCorrection.updatedAt},{$set:next},{session});
        if(update.matchedCount!==1)throw Object.assign(new Error('Correction changed; retry'),{statusCode:409});
      }else await BookCorrection.create([next],{session});
-     await BookCorrectionAudit.create([{tenantKey,financialYear,book,sourceKey,
-       action:correction.deleted?'DELETE':'EDIT',previous:currentCorrection?.toObject()||null,next,
-       reason,correctionJournalId:groups.map(x=>x.id).join(','),editedBy:req.auth.sub,
-       editedByNameSnapshot:req.auth.name||''}],{session});
    });
    let rebuildWarning='';
    if(book==='BANK'){
@@ -5173,7 +5204,7 @@ router.post('/book-corrections',async(req,res)=>{
    }
    return ok(res,{book,sourceKey,deleted:correction.deleted,adjusted:true,rebuildWarning,
      partyGlobalId:requestedPartyId||'',partyType:requestedPartyType||'',partyName},
-     correction.deleted?'Superadmin removed entry from active book; audit and balanced correction retained':'Book entry and accounting adjustment saved');
+     correction.deleted?'Entry removed from active book':'Book entry and accounting adjustment saved');
  }catch(e){return fail(res,e.message||'Unable to save Superadmin book correction',e.statusCode||400);}
  finally{if(session)await session.endSession();}
 });
@@ -5292,7 +5323,8 @@ router.get("/cashbook", async (req, res) => {
    return true;
   }).reverse();
   const page=Math.max(1,Number(req.query.page)||1),limit=Math.min(200,Math.max(1,Number(req.query.limit)||50));
-  return ok(res,{snapshotId,items:req.query.groupByMonth==='1'?[]:filtered.slice((page-1)*limit,page*limit),meta:pageMeta(page,limit,filtered.length),
+  const allRows=String(req.query.allRows||'')==='1';
+  return ok(res,{snapshotId,items:allRows?filtered:req.query.groupByMonth==='1'?[]:filtered.slice((page-1)*limit,page*limit),meta:allRows?{page:1,limit:filtered.length,total:filtered.length,pages:1}:pageMeta(page,limit,filtered.length),
    financialYear,openingBalance,...Object.fromEntries(Object.entries(period).filter(([key])=>key!=="periodRows")),
    monthlySummaries:req.query.groupByMonth==="1"?buildBookMonthSummary({financialYear,openingBalance,rows:adjusted.rows}):undefined,
    closingBalance:adjusted.closingBalance,categoryTotals:adjusted.categoryTotals,
@@ -5430,8 +5462,7 @@ const voucherEditReject=(record,kind)=>{
 // row is ineligible or changes concurrently.
 router.post("/cashbook/bulk-void",async(req,res)=>{
   if(!canViewCompanyCashbook(req.auth))return fail(res,"Missing Cashbook view permission",403);
-  const reason=cleanText(req.body?.reason);
-  if(reason.length<5)return fail(res,"Provide a deletion reason of at least 5 characters",400);
+  const reason=cleanText(req.body?.reason)||"Cashbook entry deleted";
   let selected;
   try{selected=normalizeCashbookBulkVoidSelection(req.body?.items);}
   catch(e){return fail(res,e.message,e.statusCode||400);}
@@ -5473,7 +5504,7 @@ router.post("/cashbook/bulk-void",async(req,res)=>{
         if(result.modifiedCount!==journal.length)throw Object.assign(new Error(`Journal for ${record[info.number]} changed; none were voided`),{statusCode:409});
       }
     });
-    return ok(res,{voided:verified.length,deleted:verified.length,financialYear},`${verified.length} Cashbook voucher(s) voided; audit history retained`);
+    return ok(res,{voided:verified.length,deleted:verified.length,financialYear},`${verified.length} Cashbook voucher(s) deleted`);
   }catch(e){return fail(res,e.message||"Unable to bulk delete Cashbook vouchers",e.statusCode||400);}
   finally{if(session)await session.endSession();}
 });
@@ -5481,8 +5512,7 @@ router.post("/cashbook/bulk-void",async(req,res)=>{
 router.post("/vouchers/:kind/:id/void",async(req,res)=>{
   const kind=String(req.params.kind||"").toLowerCase(),info=voucherKindInfo(kind);
   if(!info)return fail(res,"Unknown voucher type",400);
-  const reason=cleanText(req.body.reason);
-  if(reason.length<5)return fail(res,"Enter a deletion reason (at least 5 characters)",400);
+  const reason=cleanText(req.body.reason)||"Book entry deleted";
   let session;
   try{
     const tenantKey=req.auth.tenantKey;
@@ -5515,7 +5545,7 @@ router.post("/vouchers/:kind/:id/void",async(req,res)=>{
     });
     if(channel==="bank"&&record.bankAccountId)
       await recalculateBankRunningBalancesForVoucher({tenantKey,financialYear,bankAccountId:record.bankAccountId});
-    return ok(res,{voucherNo:record[info.number],voided:true},"Transaction voided and removed from active Bank/Cash books; audit retained");
+    return ok(res,{voucherNo:record[info.number],voided:true},"Transaction removed from active Bank/Cash books");
   }catch(e){return fail(res,e.message||"Unable to delete voucher safely",e.statusCode||400);}
   finally{if(session)await session.endSession();}
 });
@@ -5547,8 +5577,7 @@ router.put("/vouchers/:kind/:id/edit",async(req,res)=>{
   const kind=String(req.params.kind||"").toLowerCase(),info=voucherKindInfo(kind);
   if(!info)return fail(res,"Unknown voucher type",400);
   if(!canViewVoucherEditor(req.auth))return fail(res,"Edit Posted Voucher permission required",403);
-  const reason=cleanText(req.body.reason);
-  if(reason.length<5)return fail(res,"Enter a reason for this accounting correction (minimum 5 characters)",400);
+  const reason=cleanText(req.body.reason)||"Book entry updated";
   let session;
   try{
     const tenantKey=req.auth.tenantKey;
@@ -5593,7 +5622,7 @@ router.put("/vouchers/:kind/:id/edit",async(req,res)=>{
 
     // Ensure indexes are present *before* entering the MongoDB transaction.
     if(sourceFy!==destinationFy){
-      await Promise.all([DestinationModel.init(),destination.LedgerEntry.init(),destination.VoucherEditAudit.init()]);
+      await Promise.all([DestinationModel.init(),destination.LedgerEntry.init()]);
     }
     session=await SourceModel.db.startSession();
     await session.withTransaction(async()=>{
@@ -5653,14 +5682,6 @@ router.put("/vouchers/:kind/:id/edit",async(req,res)=>{
         const removedJournal=await source.LedgerEntry.deleteMany({_id:{$in:posting.map(x=>x._id)},tenantKey,financialYear:sourceFy,status:"POSTED"},{session});
         if(removedJournal.deletedCount!==2)throw Object.assign(new Error("Journal changed; edit aborted"),{statusCode:409});
       }
-      const audit={tenantKey,financialYear:sourceFy,voucherKind:kind,voucherId:String(record._id),
-        voucherNo:record[info.number],previous:record.toObject(),next:nextVersion,
-        previousJournal:posting.map(x=>x.toObject()),nextJournal:newAuditLines,
-        reason,editedBy:req.auth.sub,editedByNameSnapshot:req.auth.name||"",editedAt:new Date()};
-      await source.VoucherEditAudit.create([audit],{session});
-      if(destinationFy!==sourceFy)await destination.VoucherEditAudit.create([{
-        ...audit,financialYear:destinationFy,voucherNo:nextNumber,
-      }],{session});
     });
 
     let balanceWarning="";
@@ -5902,7 +5923,7 @@ router.post("/cashbook/bulk-preview",upload.single("file"),async(req,res)=>{
  try{
   if(!canViewCompanyCashbook(req.auth))return fail(res,"Missing Cashbook view permission",403);
   if(!req.file?.buffer)return fail(res,"Choose a CSV/Excel file",400);
-  const raw=readRows(req.file.buffer,{preserveText:true,formattedDates:true});
+  const raw=readRows(req.file.buffer,{preserveText:true,formattedDates:true,canonicalDates:true});
   if(raw.length>2000)return fail(res,"Maximum 2,000 Cashbook rows",400);
   const parsed=readCashbookRows(raw);
   const tenantKey=req.auth.tenantKey;
@@ -5939,7 +5960,7 @@ router.post("/cashbook/bulk-post",async(req,res)=>{
    try{
     if(!Number.isSafeInteger(x.rowNo)||x.rowNo<2)throw new Error("Invalid source row number");
     cashBulkMode(x.mode);
-    const date=parseStrictVoucherDate(x.date),debit=cashBulkAmount(x.debit),credit=cashBulkAmount(x.credit);
+    const date=requireBookDate(x.date),debit=cashBulkAmount(x.debit),credit=cashBulkAmount(x.credit);
     if(!Number.isFinite(debit)||!Number.isFinite(credit)||debit<0||credit<0||(debit>0)===(credit>0))throw new Error("Exactly one Debit or Credit amount is required");
     const kind=debit>0?"PAYMENT":"RECEIPT";
     if(!canManualVoucherAction(req.auth,"cash",kind))throw new Error("Missing create permission");

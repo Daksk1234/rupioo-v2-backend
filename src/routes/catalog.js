@@ -12,7 +12,7 @@ import {validateDiscountSlabs} from "../services/variableDiscountService.js";
 import {assertPromotionEditable} from '../services/promotionalActivityService.js';
 import express from "express";
 import multer from "multer";
-import { CompanyProfile,CompanyUnit, ProductCategory, CustomerGrade, CustomerLink, PriceList, PriceListItem, PriceDiscountRule, Product, Unit, InvoiceAdjustmentMaster } from "../models/index.js";
+import { CompanyProfile,CompanyUnit, GenericRecord, ProductCategory, CustomerGrade, CustomerLink, PriceList, PriceListItem, PriceDiscountRule, Product, Unit, InvoiceAdjustmentMaster } from "../models/index.js";
 import { requireAuth } from "../middleware/auth.js";
 import { ok, fail, pageMeta } from "../utils/http.js";
 import { readRows, resolveColumns, valueFor, cleanText } from "../utils/bulkSpreadsheet.js";
@@ -42,6 +42,7 @@ const syncCustomerGradeDiscounts = async (tenantKey) => {
   const grades = await CustomerGrade.find({ tenantKey })
     .select("code discountPct status")
     .lean();
+  await CustomerLink.updateMany({tenantKey,gradeCode:{$nin:grades.map(g=>upper(g.code))}},{$set:{gradeDiscountPct:0}});
   if (!grades.length) return;
   await CustomerLink.bulkWrite(
     grades.map((grade) => ({
@@ -84,6 +85,57 @@ router.post("/units/import-master",async(req,res)=>{
   ok(res,{inserted},"MASTER units copied into company units");
 });
 
+const exactName=value=>new RegExp(`^${escapeRegex(cleanText(value))}$`,"i");
+async function catalogDeleteConflict(resource,Model,filter){
+  const records=await Model.find(filter).lean();
+  if(resource==="units")return Boolean(await Product.exists({tenantKey:filter.tenantKey,$or:["basicUnit","packingUnit","unit"].map(k=>({[k]:{$in:records.flatMap(r=>[r.code,r.name,r.uqc]).filter(Boolean).map(exactName)}}))}));
+  if(resource==="grades")return Boolean(await CustomerLink.exists({tenantKey:filter.tenantKey,gradeCode:{$in:records.map(r=>r.code)}}));
+  if(resource==="price-lists")return Boolean(await PriceListItem.exists({tenantKey:filter.tenantKey,priceListCode:{$in:records.map(r=>r.code)}}));
+  return false;
+}
+async function categoryInUse(tenantKey,name,sub){
+  return Boolean(await Product.exists({tenantKey,category:exactName(name),...(sub?{subCategory:exactName(sub)}:{})}));
+}
+function rowStatus(v){return upper(v)==="INACTIVE"?"INACTIVE":"ACTIVE";}
+// Flat category rows; a blank subcategory denotes the parent category itself.
+router.post("/categories/rows",async(req,res)=>{
+  try{const tenantKey=req.auth.tenantKey,name=cleanText(req.body.name),sub=cleanText(req.body.subcategory),status=rowStatus(req.body.status);
+    if(!name)return fail(res,"Category name is required",400);
+    const existing=await ProductCategory.findOne(categoryNameFilter(tenantKey,name));
+    if(existing&&(!sub||existing.subcategories.some(x=>cleanText(x.name).toLowerCase()===sub.toLowerCase())))return fail(res,"Category/subcategory already exists",409);
+    const {doc}=await ensureCategory(tenantKey,name,sub?[{name:sub,status}]:[],existing?undefined:sub?"ACTIVE":status);
+    return ok(res,publicCategory(doc),"Row created",201);
+  }catch(e){return fail(res,e.message,400);}
+});
+router.put("/categories/:id/row",async(req,res)=>{
+  try{const tenantKey=req.auth.tenantKey,filter={_id:req.params.id,tenantKey},doc=await ProductCategory.findOne(filter);
+    if(!doc)return fail(res,"Category not found",404);
+    const name=cleanText(req.body.name),oldSub=cleanText(req.body.oldSubcategory),sub=cleanText(req.body.subcategory),status=rowStatus(req.body.status);
+    if(!name|| (oldSub&&!sub))return fail(res,"Category and existing subcategory names cannot be blank",400);
+    const rename=name!==doc.name;
+    if(rename){if(await ProductCategory.exists({...categoryNameFilter(tenantKey,name),_id:{$ne:doc._id}}))return fail(res,"Category already exists",409);if(await categoryInUse(tenantKey,doc.name))return fail(res,"Category is used by products; rename it only after reassigning those products",409);}
+    const subs=normalizeSubcategories(doc.subcategories);
+    if(oldSub){const i=subs.findIndex(x=>x.name===oldSub);if(i<0)return fail(res,"Subcategory not found",404);
+      if(subs.some((x,j)=>j!==i&&x.name.toLowerCase()===sub.toLowerCase()))return fail(res,"Subcategory already exists",409);
+      if(sub!==oldSub&&await categoryInUse(tenantKey,doc.name,oldSub))return fail(res,"Subcategory is used by products",409);
+      subs[i]={name:sub,status};
+    }else if(sub){if(subs.some(x=>x.name.toLowerCase()===sub.toLowerCase()))return fail(res,"Subcategory already exists",409);subs.push({name:sub,status});}
+    const saved=await ProductCategory.findOneAndUpdate({...filter,updatedAt:doc.updatedAt},{$set:{name,nameKey:name.toLowerCase(),subcategories:subs,...(!oldSub&&!sub?{status}:{})}},{new:true,runValidators:true});
+    if(!saved)return fail(res,"Category changed. Reload and try again",409);
+    return ok(res,publicCategory(saved),"Row updated");
+  }catch(e){return fail(res,e.message,400);}
+});
+router.delete("/categories/:id/row",async(req,res)=>{
+  const tenantKey=req.auth.tenantKey,filter={_id:req.params.id,tenantKey},doc=await ProductCategory.findOne(filter).lean();
+  if(!doc)return fail(res,"Category not found",404);
+  const sub=cleanText(req.query.subcategory);
+  if(!sub)return fail(res,"Subcategory name required",400);
+  if(!(doc.subcategories||[]).some(x=>x.name===sub))return fail(res,"Subcategory not found",404);
+  if(await categoryInUse(tenantKey,doc.name,sub))return fail(res,"Subcategory is used by products",409);
+  const result=await ProductCategory.updateOne(filter,{$pull:{subcategories:{name:sub}}});
+  return ok(res,{deleted:result.modifiedCount},"Subcategory permanently deleted");
+});
+
 for(const [resource,c] of Object.entries(cfg)){
   router.get(`/${resource}`,async(req,res)=>{
     const page=Math.max(1,Number(req.query.page||1)),limit=Math.min(200,Math.max(10,Number(req.query.limit||50))),q=cleanText(req.query.q);
@@ -106,7 +158,7 @@ for(const [resource,c] of Object.entries(cfg)){
     const changes={};for(const k of c.fields)if(req.body[k]!==undefined)changes[k]=req.body[k];if(resource==="units"){delete changes.code;if(changes.name!==undefined){changes.name=cleanText(changes.name);if(!changes.name)return fail(res,"Unit name is required",400);if(await CompanyUnit.exists({tenantKey:req.auth.tenantKey,_id:{$ne:req.params.id},name:new RegExp(`^${escapeRegex(changes.name)}$`,"i")}))return fail(res,"Unit already exists",409);}}if(changes.code)changes.code=upper(changes.code);if(changes.gradeCode)changes.gradeCode=upper(changes.gradeCode);if(changes.status)changes.status=upper(changes.status);
     const doc=await c.Model.findOneAndUpdate({_id:req.params.id,tenantKey:req.auth.tenantKey},changes,{new:true,runValidators:true});if(!doc)return fail(res,"Record not found",404);await repriceIfGradeChanged(resource,req.auth.tenantKey);ok(res,doc,"Updated");
   });
-  router.delete(`/${resource}/:id`,async(req,res)=>{const doc=await c.Model.findOneAndUpdate({_id:req.params.id,tenantKey:req.auth.tenantKey},{status:"INACTIVE"},{new:true});if(!doc)return fail(res,"Record not found",404);await repriceIfGradeChanged(resource,req.auth.tenantKey);ok(res,doc,"Deactivated");});
+  router.delete(`/${resource}/:id`,async(req,res)=>{const filter={_id:req.params.id,tenantKey:req.auth.tenantKey};if(await catalogDeleteConflict(resource,c.Model,filter))return fail(res,"Record is in use and cannot be deleted",409);const doc=await c.Model.findOneAndDelete(filter);if(!doc)return fail(res,"Record not found",404);await repriceIfGradeChanged(resource,req.auth.tenantKey);ok(res,{deleted:1},"Deleted");});
   router.post(`/${resource}/bulk-upload`,upload.single("file"),async(req,res)=>{
     if(!req.file?.buffer)return fail(res,"Excel/CSV file is required",400);let rows;try{rows=readRows(req.file.buffer)}catch{return fail(res,"Unable to read file",400)}if(!rows.length)return fail(res,"No rows found",400);
     const fields=c.fields.filter(k=>resource!=="units"||k!=="code").map(k=>({key:k,label:resource==="grades"?({name:"Grade Name",discountPct:"Grade Discount %",code:"Grade Code"}[k]||k):k,aliases:resource==="units"&&k==="name"?["Unit Name","Unit"]:resource==="grades"?({name:["Name"],discountPct:["Discount","Discount %","discountPct"]}[k]||[]):[],required:c.required.includes(k),type:["discountPct","defaultDiscountPct","decimals"].includes(k)?"number":undefined}));
@@ -117,15 +169,15 @@ for(const [resource,c] of Object.entries(cfg)){
     if(!ops.length)return fail(res,"No valid rows",400,{errors});const r=await c.Model.bulkWrite(ops,{ordered:false});await repriceIfGradeChanged(resource,req.auth.tenantKey);ok(res,{received:rows.length,valid:ops.length,inserted:r.upsertedCount||0,updated:r.modifiedCount||0,invalid:rows.length-ops.length,errors},"Bulk upload completed");
   });
   router.post(`/${resource}/bulk-edit`,async(req,res)=>{if(resource==="units")return fail(res,"Bulk edit is disabled",405);const ids=(req.body.selection?.ids||[]).filter(Boolean),changes=req.body.changes||{};if(!ids.length)return fail(res,"Select records",400);const safe={};for(const k of c.fields)if(changes[k]!==undefined&&changes[k]!=="")safe[k]=changes[k];if(!Object.keys(safe).length)return fail(res,"Enter values to change",400);const r=await c.Model.updateMany({_id:{$in:ids},tenantKey:req.auth.tenantKey},{$set:safe},{runValidators:true});await repriceIfGradeChanged(resource,req.auth.tenantKey);ok(res,{updated:r.modifiedCount},`${r.modifiedCount} updated`)});
-  router.post(`/${resource}/bulk-delete`,async(req,res)=>{const ids=(req.body.selection?.ids||[]).filter(Boolean);if(!ids.length)return fail(res,"Select records",400);const r=await c.Model.updateMany({_id:{$in:ids},tenantKey:req.auth.tenantKey},{$set:{status:"INACTIVE"}});await repriceIfGradeChanged(resource,req.auth.tenantKey);ok(res,{deleted:r.modifiedCount,soft:true},`${r.modifiedCount} deactivated`)});
+  router.post(`/${resource}/bulk-delete`,async(req,res)=>{const ids=(req.body.selection?.ids||[]).filter(Boolean);if(!ids.length)return fail(res,"Select records",400);const filter={_id:{$in:ids},tenantKey:req.auth.tenantKey};if(await catalogDeleteConflict(resource,c.Model,filter))return fail(res,"Selected records are in use and cannot be deleted",409);const r=await c.Model.deleteMany(filter);await repriceIfGradeChanged(resource,req.auth.tenantKey);ok(res,{deleted:r.deletedCount},`${r.deletedCount} deleted`)});
 }
 
 router.get("/categories",async(req,res)=>{const page=Math.max(1,Number(req.query.page||1)),limit=Math.min(200,Math.max(10,Number(req.query.limit||50))),q=cleanText(req.query.q);const f={tenantKey:req.auth.tenantKey};if(q)f.$or=[{name:new RegExp(escapeRegex(q),"i")},{"subcategories.name":new RegExp(escapeRegex(q),"i")}];const[items,total]=await Promise.all([ProductCategory.find(f).sort({name:1}).skip((page-1)*limit).limit(limit).lean(),ProductCategory.countDocuments(f)]);ok(res,{items:items.map(publicCategory),meta:pageMeta(page,limit,total)})});
 router.post("/categories",async(req,res)=>{try{const name=cleanText(req.body.name);if(!name)return fail(res,"Category name is required",400);if(await ProductCategory.exists(categoryNameFilter(req.auth.tenantKey,name)))return fail(res,"Category already exists",409);const {doc}=await ensureCategory(req.auth.tenantKey,name,req.body.subcategories,upper(req.body.status||"ACTIVE"));ok(res,publicCategory(doc),"Category created",201)}catch(e){return fail(res,e.message,400)}});
 router.put("/categories/:id",async(req,res)=>{const name=cleanText(req.body.name);if(!name)return fail(res,"Category name is required",400);if(await ProductCategory.exists({...categoryNameFilter(req.auth.tenantKey,name),_id:{$ne:req.params.id}}))return fail(res,"Category already exists",409);const doc=await ProductCategory.findOneAndUpdate({_id:req.params.id,tenantKey:req.auth.tenantKey},{ $set:{name,nameKey:name.toLowerCase(),subcategories:normalizeSubcategories(req.body.subcategories),status:upper(req.body.status||"ACTIVE")}},{new:true,runValidators:true});if(!doc)return fail(res,"Category not found",404);ok(res,publicCategory(doc),"Category updated")});
-router.delete("/categories/:id",async(req,res)=>{const doc=await ProductCategory.findOneAndUpdate({_id:req.params.id,tenantKey:req.auth.tenantKey},{status:"INACTIVE"},{new:true});if(!doc)return fail(res,"Category not found",404);ok(res,publicCategory(doc),"Category deactivated")});
-router.post("/categories/bulk-upload",upload.single("file"),async(req,res)=>{if(!req.file?.buffer)return fail(res,"Excel/CSV file is required",400);let rows;try{rows=readRows(req.file.buffer)}catch{return fail(res,"Unable to read file",400)}if(!rows.length)return fail(res,"No rows found",400);const fields=[{key:"name",label:"Category",aliases:["category name" ]},{key:"subcategories",label:"Sub Categories",aliases:["subcategory","sub category","sub cat"]},{key:"status",label:"Status"}],cols=resolveColumns(rows[0],fields);let inserted=0,updated=0;const errors=[];for(let i=0;i<rows.length;i++){const raw=rows[i];try{const result=await ensureCategory(req.auth.tenantKey,valueFor(raw,cols.name),valueFor(raw,cols.subcategories),upper(valueFor(raw,cols.status)||"ACTIVE"));if(result.inserted)inserted++;else updated++;}catch(e){errors.push({row:i+2,error:e.message});}}ok(res,{received:rows.length,valid:inserted+updated,inserted,updated,invalid:errors.length,errors},"Category bulk upload completed")});
-router.post("/categories/bulk-delete",async(req,res)=>{const ids=(req.body.selection?.ids||[]).filter(Boolean);if(!ids.length)return fail(res,"Select categories",400);const r=await ProductCategory.updateMany({_id:{$in:ids},tenantKey:req.auth.tenantKey},{$set:{status:"INACTIVE"}});ok(res,{deleted:r.modifiedCount,soft:true},`${r.modifiedCount} categories deactivated`)});
+router.delete("/categories/:id",async(req,res)=>{const filter={_id:req.params.id,tenantKey:req.auth.tenantKey};const doc=await ProductCategory.findOne(filter).lean();if(!doc)return fail(res,"Category not found",404);if(await categoryInUse(req.auth.tenantKey,doc.name))return fail(res,"Category is used by products",409);await ProductCategory.deleteOne(filter);ok(res,{deleted:1},"Category permanently deleted")});
+router.post("/categories/bulk-upload",upload.single("file"),async(req,res)=>{if(!req.file?.buffer)return fail(res,"Excel/CSV file is required",400);let rows;try{rows=readRows(req.file.buffer)}catch{return fail(res,"Unable to read file",400)}if(!rows.length)return fail(res,"No rows found",400);const fields=[{key:"name",label:"Category",aliases:["category name" ]},{key:"subcategories",label:"Sub Categories",aliases:["subcategory","sub category","sub cat","subcategory name","sub category name"]},{key:"status",label:"Status"}],cols=resolveColumns(rows[0],fields);let inserted=0,updated=0;const errors=[];for(let i=0;i<rows.length;i++){const raw=rows[i];try{const name=valueFor(raw,cols.name),status=rowStatus(valueFor(raw,cols.status)),subs=normalizeSubcategories(valueFor(raw,cols.subcategories)).map(x=>({...x,status}));const result=await ensureCategory(req.auth.tenantKey,name,subs,subs.length?undefined:status);for(const sub of subs)await ProductCategory.updateOne({_id:result.doc._id,tenantKey:req.auth.tenantKey,"subcategories.name":exactName(sub.name)},{$set:{"subcategories.$.status":sub.status}});if(result.inserted)inserted++;else updated++;}catch(e){errors.push({row:i+2,error:e.message});}}ok(res,{received:rows.length,valid:inserted+updated,inserted,updated,invalid:errors.length,errors},"Category bulk upload completed")});
+router.post("/categories/bulk-delete",async(req,res)=>{const ids=(req.body.selection?.ids||[]).filter(Boolean);if(!ids.length)return fail(res,"Select categories",400);const filter={_id:{$in:ids},tenantKey:req.auth.tenantKey};for(const row of await ProductCategory.find(filter).lean()){if(await categoryInUse(req.auth.tenantKey,row.name))return fail(res,`${row.name} is used by products`,409);}const r=await ProductCategory.deleteMany(filter);ok(res,{deleted:r.deletedCount},`${r.deletedCount} categories permanently deleted`)});
 
 
 async function validatePromotionProducts(tenantKey,config){
@@ -147,11 +199,11 @@ router.put("/invoice-adjustments/:id",async(req,res)=>{
 });
 router.delete("/invoice-adjustments/:id",async(req,res)=>{
   if(!isAdminAuth(req.auth))return fail(res,"Superadmin access required",403);
-  const doc=await InvoiceAdjustmentMaster.findOneAndUpdate({_id:req.params.id,tenantKey:req.auth.tenantKey},{$set:{status:"INACTIVE"}},{new:true});if(!doc)return fail(res,"Adjustment not found",404);return ok(res,doc);
+  const doc=await InvoiceAdjustmentMaster.findOneAndDelete({_id:req.params.id,tenantKey:req.auth.tenantKey});if(!doc)return fail(res,"Adjustment not found",404);return ok(res,doc);
 });
 router.delete("/price-discount-rules/:id",async(req,res)=>{
   if(!isAdminAuth(req.auth))return fail(res,"Superadmin access required",403);
-  const doc=await PriceDiscountRule.findOneAndUpdate({_id:req.params.id,tenantKey:req.auth.tenantKey},{$set:{status:"INACTIVE"}},{new:true});if(!doc)return fail(res,"Discount not found",404);return ok(res,doc);
+  const filter={_id:req.params.id,tenantKey:req.auth.tenantKey};const doc=await PriceDiscountRule.findOne(filter);if(!doc)return fail(res,"Discount not found",404);if(await GenericRecord.exists({tenantKey:req.auth.tenantKey,app:"dms",resource:"invoice-promotion-rewards","data.ruleCode":doc.code}))return fail(res,"Discount has reward history and cannot be deleted",409);await doc.deleteOne();return ok(res,{deleted:true});
 });
 
 /* Tenant-owned discounts are listed on both Grade Discounts and Price List. */

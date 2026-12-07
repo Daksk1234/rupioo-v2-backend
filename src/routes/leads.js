@@ -852,9 +852,11 @@ router.post("/bulk-edit", async (req, res) => {
 
 router.post("/bulk-delete",async(req,res)=>{
  const ids=(req.body.selection?.ids||[]).map(String);if(!ids.length)return fail(res,"Select leads",400);
- const {filter}=await visibleLeadFilter(req,{tenantKey:req.auth.tenantKey,_id:{$in:ids},stage:{$nin:["PENDING_VERIFICATION","DELETED"]}});
- const result=await Lead.updateMany(filter,{$set:{stage:"DELETED",nextFollowUpAt:null,lastActivityAt:new Date()}});
- return ok(res,{deleted:result.modifiedCount},"Selected leads deleted");
+ const {filter}=await visibleLeadFilter(req,{tenantKey:req.auth.tenantKey,_id:{$in:ids},stage:{$nin:["PENDING_VERIFICATION","CUSTOMER"]}});
+ const rows=await Lead.find(filter).select("_id leadId").lean();const selectedIds=rows.map(r=>r._id);
+ const result=await Lead.deleteMany({...filter,_id:{$in:selectedIds}});
+ await LeadVisit.deleteMany({tenantKey:req.auth.tenantKey,leadObjectId:{$in:selectedIds}});
+ return ok(res,{deleted:result.deletedCount},"Selected leads permanently deleted");
 });
 
 router.put("/:id", async (req, res) => {
@@ -1049,21 +1051,10 @@ router.delete("/:id", async (req, res) => {
   if (!lead) return fail(res, "Lead not found", 404);
   if (lead.stage === "PENDING_VERIFICATION") return fail(res,"Review the pending customer conversion before deleting this lead",409);
 
-  // Keep the old hard-delete behaviour for an untouched Admin-created NEW
-  // lead; every worked lead is soft-deleted so its audit history is preserved.
-  const visitCount = await LeadVisit.countDocuments({ tenantKey: req.auth.tenantKey, leadObjectId: lead._id });
-  if (isAdmin(req) && !visitCount && !(lead.activities || []).length && lead.stage === "NEW") {
-    await lead.deleteOne();
-    return ok(res, { deleted: true, hardDeleted: true }, "Unused lead deleted");
-  }
-
-  const now = new Date();
-  lead.activities.push({ type: "DELETED", outcome: "REMOVED_FROM_APP", note: clean(req.body?.reason), at: now, userId: req.auth.sub });
-  lead.stage = "DELETED";
-  lead.nextFollowUpAt = undefined;
-  lead.lastActivityAt = now;
-  await lead.save();
-  return ok(res, { deleted: true, hardDeleted: false }, "Lead removed. Audit history retained.");
+  if(lead.stage === "CUSTOMER")return fail(res,"Converted leads are linked to customer onboarding and cannot be deleted",409);
+  await lead.deleteOne();
+  await LeadVisit.deleteMany({tenantKey:req.auth.tenantKey,leadObjectId:lead._id});
+  return ok(res,{deleted:true,hardDeleted:true},"Lead permanently deleted");
 });
 
 export default router;

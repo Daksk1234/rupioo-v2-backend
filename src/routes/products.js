@@ -5,7 +5,7 @@ import express from "express";
 import multer from "multer";
 import path from "path";
 import XLSX from "xlsx";
-import { Product, Unit, CompanyUnit, GenericRecord, FileMeta } from "../models/index.js";
+import { Product, Unit, CompanyUnit, GenericRecord, FileMeta, ProductCategory } from "../models/index.js";
 import { ok, fail, pageMeta } from "../utils/http.js";
 import { requireAuth } from "../middleware/auth.js";
 import { profitMetrics } from "../services/pricingService.js";
@@ -713,14 +713,11 @@ router.post("/bulk-delete", async (req, res) => {
     return fail(res, `Cannot delete/deactivate product(s) already involved in stock or transactions: ${names.join(", ")}${used.length > 8 ? "…" : ""}`, 409);
   }
 
-  const result = await Product.updateMany(
-    { _id: { $in: ids }, tenantKey: req.auth.tenantKey },
-    { $set: { status: "INACTIVE" } },
-  );
+  const result = await Product.deleteMany({ _id: { $in: ids }, tenantKey: req.auth.tenantKey });
   return ok(
     res,
-    { deleted: result.modifiedCount, soft: true },
-    `${result.modifiedCount} product(s) deactivated`,
+    { deleted: result.deletedCount },
+    `${result.deletedCount} product(s) permanently deleted`,
   );
 });
 
@@ -858,6 +855,20 @@ router.get("/:id",async(req,res)=>{
   const [effectiveProduct]=await applySavedCommonPrices(await datedProductRates([product],req.query.date),req.auth.tenantKey);
   if(!isAdminAuth(req.auth)){delete effectiveProduct.minimumProfitPct;delete effectiveProduct.pricingScheme;}
   return ok(res,effectiveProduct);
+});
+
+// Only classification changes: no stock, prices, identifiers or invoice snapshots are touched.
+router.patch("/:id/classification", async (req,res)=>{
+ try {
+  if(req.auth.role!=="MASTER"&&!canPageAction(req.auth.permissions||[],"/dms/products","edit"))return fail(res,"Product edit permission required",403);
+  const category=cleanText(req.body?.category),subCategory=cleanText(req.body?.subCategory);
+  const master=await ProductCategory.findOne({tenantKey:req.auth.tenantKey,name:category,status:{$ne:"INACTIVE"}}).lean();
+  const sub=master?.subcategories?.find(x=>x.name===subCategory&&x.status!=="INACTIVE");
+  if(!master||!sub)return fail(res,"Select an active category and its active subcategory",400);
+  const result=await Product.updateOne({_id:req.params.id,tenantKey:req.auth.tenantKey},{$set:{category:master.name,subCategory:sub.name}},{runValidators:true});
+  if(!result.matchedCount)return fail(res,"Product not found",404);
+  return ok(res,{category:master.name,subCategory:sub.name},"Product classification updated");
+ }catch(e){return fail(res,e.message,400);}
 });
 
 router.put("/:id", async (req, res) => {
@@ -1005,12 +1016,8 @@ router.delete("/:id", async (req, res) => {
   if (inUse.has(String(req.params.id))) {
     return fail(res, `${existing.name || existing.sku || "Product"} is already involved in stock/transactions and cannot be deleted or deactivated. Edit it instead.`, 409);
   }
-  const product = await Product.findOneAndUpdate(
-    { _id: req.params.id, tenantKey: req.auth.tenantKey },
-    { status: "INACTIVE" },
-    { new: true },
-  );
-  return ok(res, { deleted: true, soft: true }, "Product deactivated");
+  await Product.deleteOne({ _id: req.params.id, tenantKey: req.auth.tenantKey });
+  return ok(res, { deleted: true }, "Product permanently deleted");
 });
 
 router.post("/:id/check-price", async (req, res) => {

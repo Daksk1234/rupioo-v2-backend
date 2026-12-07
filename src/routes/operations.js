@@ -2,7 +2,7 @@ import {lookupCustomerGst} from "../services/customerGstLookupService.js";
 import express from "express";
 import crypto from "node:crypto";
 import multer from "multer";
-import { Transporter, GlobalTransporterMaster, GlobalTransporterStation, GlobalTransporterLane, Territory, Pincode, CompanyProfile, CustomerLink } from "../models/index.js";
+import { Transporter, GlobalTransporterMaster, GlobalTransporterStation, GlobalTransporterLane, Territory, Pincode, CompanyProfile, CustomerLink, User, Employee, Lead } from "../models/index.js";
 import { requireAuth } from "../middleware/auth.js";
 import { ok, fail, pageMeta } from "../utils/http.js";
 import { readRows, resolveColumns, valueFor, cleanText } from "../utils/bulkSpreadsheet.js";
@@ -87,15 +87,35 @@ async function ensureGlobalTransporterFromCompany(payload={}){
 
 // Global PIN master is the only source of service cities/pincodes.
 router.get("/transporters/service-cities",async(req,res)=>{
-  const q=cleanText(req.query.q||"").slice(0,70);
-  if(q.length<2)return ok(res,{items:[]});
-  const items=await Pincode.aggregate([
-    {$match:{city:{$regex:regexSafe(q),$options:"i"},status:{$ne:"INACTIVE"}}},
-    {$group:{_id:{city:"$city",district:"$district",state:"$state"},pins:{$addToSet:"$pincode"}}},
-    {$sort:{"_id.city":1,"_id.state":1}},{$limit:50},
-    {$project:{_id:0,city:"$_id.city",district:"$_id.district",state:"$_id.state",count:{$size:"$pins"}}},
-  ]);
-  return ok(res,{items});
+ try{
+  const q=cleanText(req.query.q||"").slice(0,100),tokens=[...new Set(q.split(/[^\p{L}\p{N}]+/u).filter(Boolean))].slice(0,8);
+  if(q.length<2||!tokens.length)return ok(res,{items:[]});
+  const fields=["pincode","area","city","district","state","country"];
+  const search=async(words)=>{
+   const match={$and:words.map(word=>({$or:fields.map(field=>({[field]:{$regex:regexSafe(word),$options:"i"}}))})),status:{$ne:"INACTIVE"}};
+   const score=(field,weight)=>({$cond:[{$regexMatch:{input:{$ifNull:[`$${field}`,""]},regex:`^${regexSafe(q)}$`,options:"i"}},weight,0]});
+   return Pincode.aggregate([
+    {$match:match},{$addFields:{rank:{$add:[score("pincode",120),score("city",100),score("area",90),score("district",60),score("state",40),...tokens.flatMap(word=>["city","area","pincode","district","state"].map((field,i)=>({$cond:[{$regexMatch:{input:{$ifNull:[`$${field}`,""]},regex:`^${regexSafe(word)}`,options:"i"}},[12,10,15,6,4][i],0]})))]}}},
+    {$sort:{rank:-1,pincode:1,area:1}},{$group:{_id:{city:"$city",district:"$district",state:"$state"},rank:{$max:"$rank"},pins:{$addToSet:"$pincode"},example:{$first:{pincode:"$pincode",area:"$area",city:"$city",district:"$district",state:"$state"}}}},
+    {$sort:{rank:-1,"_id.city":1,"_id.state":1}},{$limit:50},{$project:{_id:0,city:"$_id.city",district:"$_id.district",state:"$_id.state",rank:1,count:{$size:"$pins"},example:1}}
+   ]).option({maxTimeMS:8000});
+  };
+  let groups=await search(tokens);
+  // Prefix fallback for incomplete or misspelled words; no guessed PIN codes.
+  if(!groups.length&&tokens.some(x=>x.length>=5&&!/^\d+$/.test(x)))groups=await search(tokens.map(x=>x.length>=5&&!/^\d+$/.test(x)?x.slice(0,Math.max(3,x.length-2)):x));
+  const pinQuery=tokens.some(x=>/^\d{3,6}$/.test(x));
+  const items=[];
+  for(const g of groups){
+   if(!g.city||!g.state)continue;
+   const ex=g.example;
+   const areaMatch=tokens.some(t=>ex?.area?.toLowerCase().includes(t.toLowerCase())&&!g.city.toLowerCase().includes(t.toLowerCase())&&!g.district?.toLowerCase().includes(t.toLowerCase())&&!g.state.toLowerCase().includes(t.toLowerCase()));
+   if((pinQuery||areaMatch)&&ex?.pincode)items.push({...ex,kind:"PIN",count:1,rank:g.rank+1});
+   if(!pinQuery)items.push({city:g.city,district:g.district,state:g.state,kind:"CITY",count:g.count,rank:g.rank});
+  }
+  // For PIN queries, expose all matching individual PINs, not just one per city.
+  if(pinQuery){const filter={status:{$ne:"INACTIVE"},$and:tokens.map(word=>({$or:fields.map(field=>({[field]:{$regex:regexSafe(word),$options:"i"}}))}))};const pins=await Pincode.find(filter).select("pincode area city district state").sort({pincode:1,area:1}).limit(150).lean();for(const r of pins)items.push({...r,kind:"PIN",count:1,rank:r.pincode===q?1000:0});}
+  const ranked=items.sort((a,b)=>b.rank-a.rank);const seen=new Set();return ok(res,{items:ranked.filter(x=>{const key=x.kind==="PIN"?`PIN:${x.pincode}`:`CITY:${x.city}|${x.district}|${x.state}`;if(seen.has(key))return false;seen.add(key);return true;}).slice(0,50)});
+ }catch(e){return fail(res,e.message||"PIN search failed",400);}
 });
 router.post("/transporters/service-city-pincodes",async(req,res)=>{
   const city=cleanText(req.body?.city),district=cleanText(req.body?.district),state=cleanText(req.body?.state);
@@ -347,7 +367,8 @@ router.post("/territories/bulk-upload",upload.single("file"),async(req,res)=>{
   let inserted=0,updated=0;for(let i=0;i<ops.length;i+=500){const r=await Territory.bulkWrite(ops.slice(i,i+500),{ordered:false});inserted+=r.upsertedCount||0;updated+=r.modifiedCount||0;}ok(res,{received:rows.length,valid:ops.length,inserted,updated,invalid:errors.length,errors},"Territory bulk upload completed");
 });
 router.post("/territories/bulk-edit",async(req,res)=>{const ids=(req.body.selection?.ids||[]).filter(Boolean);if(!ids.length)return fail(res,"Select at least one territory",400);const allowed=["userId","managerId","status"];const changes={};for(const k of allowed)if(req.body.changes?.[k]!==undefined&&req.body.changes[k]!=="")changes[k]=k==="status"?upper(req.body.changes[k]):req.body.changes[k];if(!Object.keys(changes).length)return fail(res,"Enter at least one value to change",400);const result=await Territory.updateMany({_id:{$in:ids},tenantKey:req.auth.tenantKey},{$set:changes});ok(res,{matched:result.matchedCount,updated:result.modifiedCount},`${result.modifiedCount} territory(s) updated`);});
-router.post("/territories/bulk-delete",async(req,res)=>{const ids=(req.body.selection?.ids||[]).filter(Boolean);if(!ids.length)return fail(res,"Select at least one territory",400);const result=await Territory.updateMany({_id:{$in:ids},tenantKey:req.auth.tenantKey},{$set:{status:"INACTIVE"}});ok(res,{deleted:result.modifiedCount,soft:true},`${result.modifiedCount} territory(s) deactivated`);});
+async function territoryDeleteConflict(tenantKey,ids){return (await Promise.all([CustomerLink,User,Employee,Lead].map(Model=>Model.exists({tenantKey,territoryId:{$in:ids.map(String)}})))).some(Boolean);}
+router.post("/territories/bulk-delete",async(req,res)=>{const ids=(req.body.selection?.ids||[]).filter(Boolean);if(!ids.length)return fail(res,"Select at least one territory",400);if(await territoryDeleteConflict(req.auth.tenantKey,ids))return fail(res,"Selected territory is assigned to a record",409);const result=await Territory.deleteMany({_id:{$in:ids},tenantKey:req.auth.tenantKey});ok(res,{deleted:result.deletedCount},`${result.deletedCount} territory(s) permanently deleted`);});
 router.put("/territories/:id",async(req,res)=>{const payload={...req.body};if(payload.pincodes)payload.pincodes=payload.pincodes.map(String);const t=await Territory.findOneAndUpdate({_id:req.params.id,tenantKey:req.auth.tenantKey},payload,{new:true,runValidators:true});if(!t)return fail(res,"Territory not found",404);ok(res,t,"Territory updated");});
-router.delete("/territories/:id",async(req,res)=>{const t=await Territory.findOneAndUpdate({_id:req.params.id,tenantKey:req.auth.tenantKey},{status:"INACTIVE"},{new:true});if(!t)return fail(res,"Territory not found",404);ok(res,{deleted:true,soft:true},"Territory deactivated");});
+router.delete("/territories/:id",async(req,res)=>{if(await territoryDeleteConflict(req.auth.tenantKey,[req.params.id]))return fail(res,"Territory is assigned to a record",409);const t=await Territory.findOneAndDelete({_id:req.params.id,tenantKey:req.auth.tenantKey});if(!t)return fail(res,"Territory not found",404);ok(res,{deleted:true},"Territory permanently deleted");});
 export default router;

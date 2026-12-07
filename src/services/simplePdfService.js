@@ -142,12 +142,12 @@ export async function buildLedgerPdf({ company, companyLogo = null, customer, fi
 
   const drawCenteredHeader = () => {
     doc.font("Helvetica-Bold").fontSize(7.5).fillColor("#374151");
-    let y = 39;
+    let y = 24;
     if (challan) {
-      // The separate operational challan document keeps its existing header.
+      // Challan exports omit all issuing-company details.
       doc.text("CHALLAN LEDGER - OPERATIONAL SETTLEMENT REGISTER (NOT GENERAL LEDGER)", margin, 24, { width: usableWidth, align: "center" });
+      y = doc.y + 3;
     } else {
-      y = 24;
       if (companyLogo) {
         try {
           const image = doc.openImage(companyLogo);
@@ -160,23 +160,23 @@ export async function buildLedgerPdf({ company, companyLogo = null, customer, fi
           // Leave the company name visible if the logo cannot be embedded.
         }
       }
-    }
-    doc.font("Helvetica-Bold").fontSize(14).fillColor("#111827")
-      .text(companyName, margin, y, { width: usableWidth, align: "center" });
-    y = doc.y + 3;
-    doc.font("Helvetica").fontSize(8.5).fillColor("#4B5563");
-    if (company?.registeredAddress) {
-      doc.text(String(company.registeredAddress), margin, y, { width: usableWidth, align: "center" });
-      y = doc.y + 2;
-    }
-    const contact = [company?.email, company?.mobile].filter(Boolean).join("  |  ");
-    if (contact) {
-      doc.text(contact, margin, y, { width: usableWidth, align: "center" });
-      y = doc.y + 2;
-    }
-    if (company?.gstin) {
-      doc.text(`GSTIN: ${company.gstin}`, margin, y, { width: usableWidth, align: "center" });
-      y = doc.y + 2;
+      doc.font("Helvetica-Bold").fontSize(14).fillColor("#111827")
+        .text(companyName, margin, y, { width: usableWidth, align: "center" });
+      y = doc.y + 3;
+      doc.font("Helvetica").fontSize(8.5).fillColor("#4B5563");
+      if (company?.registeredAddress) {
+        doc.text(String(company.registeredAddress), margin, y, { width: usableWidth, align: "center" });
+        y = doc.y + 2;
+      }
+      const contact = [company?.email, company?.mobile].filter(Boolean).join("  |  ");
+      if (contact) {
+        doc.text(contact, margin, y, { width: usableWidth, align: "center" });
+        y = doc.y + 2;
+      }
+      if (company?.gstin) {
+        doc.text(`GSTIN: ${company.gstin}`, margin, y, { width: usableWidth, align: "center" });
+        y = doc.y + 2;
+      }
     }
     doc.font("Helvetica-Bold").fontSize(12).fillColor("#111827")
       .text(`${partyName} - ${challan ? "Challan Ledger" : "Ledger"}${financialYear ? ` (${financialYear})` : ""}`, margin, y + 5, { width: usableWidth, align: "center" });

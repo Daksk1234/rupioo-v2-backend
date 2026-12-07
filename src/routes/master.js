@@ -3,7 +3,7 @@ import express from "express";
 import multer from "multer";
 import XLSX from "xlsx";
 import crypto from "node:crypto";
-import { Plan, Pincode, Hsn, IfscMaster, GlobalCustomer, GlobalTransporterMaster, GlobalTransporterStation, GlobalTransporterLane, Unit, AccountTemplate, Barcode, Branding } from "../models/index.js";
+import { Plan, Pincode, Hsn, IfscMaster, GlobalCustomer, GlobalTransporterMaster, GlobalTransporterStation, GlobalTransporterLane, Transporter, CustomerLink, Unit, AccountTemplate, Barcode, Branding } from "../models/index.js";
 import { ok, fail, pageMeta } from "../utils/http.js";
 import { requireAuth } from "../middleware/auth.js";
 import { requireMaster } from "../middleware/permission.js";
@@ -388,9 +388,8 @@ router.put("/ifsc/:id", async (req, res) => {
 router.delete("/ifsc/:id", async (req, res) => {
   const row = await IfscMaster.findById(req.params.id);
   if (!row) return fail(res, "IFSC branch not found", 404);
-  row.status = "INACTIVE";
-  await row.save();
-  return ok(res, { id: row._id, status: row.status }, "IFSC branch deactivated");
+  await row.deleteOne();
+  return ok(res, { id: row._id, deleted:true }, "IFSC branch deleted");
 });
 
 router.post("/ifsc/bulk-upload", upload.single("file"), async (req, res) => {
@@ -515,7 +514,9 @@ router.put("/transporters/:id", async (req, res) => {
 
 router.delete("/transporters/:id", async (req, res) => {
   const current = await GlobalTransporterMaster.findById(req.params.id); if (!current) return fail(res, "Global transporter not found", 404);
-  current.status = "INACTIVE"; await current.save(); return ok(res, { id: current._id, status: current.status }, "Global transporter deactivated");
+  const globalTransporterId=current.globalTransporterId;
+  if(await Transporter.exists({globalTransporterId})||await CustomerLink.exists({"transporters.globalTransporterId":globalTransporterId})||await GlobalTransporterStation.exists({globalTransporterId})||await GlobalTransporterLane.exists({globalTransporterId}))return fail(res,"Transporter is linked to companies, customers, stations or lanes",409);
+  await current.deleteOne();return ok(res,{id:current._id,deleted:true},"Global transporter deleted");
 });
 
 router.post("/transporters/bulk-upload", upload.single("file"), async (req, res) => {
@@ -559,11 +560,11 @@ router.post("/transporter-stations", async (req,res) => {
   const item=await GlobalTransporterStation.findOneAndUpdate({stationId},{$set:{...req.body,stationId,globalTransporterId:gid,name,pincode,stationType:String(req.body.stationType||"BOTH").toUpperCase(),servicePincodes:(req.body.servicePincodes||[]).map(normalizePincode).filter(Boolean),serviceCities:(req.body.serviceCities||[]).map(clean).filter(Boolean),serviceStates:(req.body.serviceStates||[]).map(clean).filter(Boolean),status:String(req.body.status||"ACTIVE").toUpperCase()}},{upsert:true,new:true,setDefaultsOnInsert:true,runValidators:true});return ok(res,item,"Transporter station saved",201);
 });
 router.put("/transporter-stations/:id", async (req,res) => {const item=await GlobalTransporterStation.findByIdAndUpdate(req.params.id,{$set:req.body},{new:true,runValidators:true});if(!item)return fail(res,"Transporter station not found",404);return ok(res,item,"Transporter station updated");});
-router.delete("/transporter-stations/:id", async (req,res) => {const item=await GlobalTransporterStation.findByIdAndUpdate(req.params.id,{$set:{status:"INACTIVE"}},{new:true});if(!item)return fail(res,"Transporter station not found",404);return ok(res,item,"Transporter station deactivated");});
+router.delete("/transporter-stations/:id", async (req,res) => {const item=await GlobalTransporterStation.findById(req.params.id);if(!item)return fail(res,"Transporter station not found",404);if(await GlobalTransporterLane.exists({$or:[{originStationId:item.stationId},{destinationStationId:item.stationId}]})||await Transporter.exists({globalTransporterId:item.globalTransporterId})||await CustomerLink.exists({"transporters.stationId":item.stationId}))return fail(res,"Station has linked companies, customers or lanes",409);await item.deleteOne();return ok(res,{deleted:true},"Transporter station deleted");});
 router.get("/transporter-lanes", async (req,res) => {const filter={status:{$ne:"INACTIVE"}};if(req.query.globalTransporterId)filter.globalTransporterId=clean(req.query.globalTransporterId);const items=await GlobalTransporterLane.find(filter).sort({createdAt:-1}).limit(1000).lean();return ok(res,{items});});
 router.post("/transporter-lanes", async (req,res) => {const gid=clean(req.body.globalTransporterId),origin=clean(req.body.originStationId),destination=clean(req.body.destinationStationId);if(!gid||!origin||!destination)return fail(res,"Transporter, Origin Station and Destination Station are required",400);const laneId=`GTL-${crypto.createHash("sha1").update(`${gid}|${origin}|${destination}`).digest("hex").slice(0,12).toUpperCase()}`;const item=await GlobalTransporterLane.findOneAndUpdate({laneId},{$set:{...req.body,laneId,globalTransporterId:gid,originStationId:origin,destinationStationId:destination,status:String(req.body.status||"ACTIVE").toUpperCase()}},{upsert:true,new:true,runValidators:true,setDefaultsOnInsert:true});return ok(res,item,"Transporter lane saved",201);});
 router.put("/transporter-lanes/:id", async (req,res) => {const item=await GlobalTransporterLane.findByIdAndUpdate(req.params.id,{$set:req.body},{new:true,runValidators:true});if(!item)return fail(res,"Transporter lane not found",404);return ok(res,item,"Transporter lane updated");});
-router.delete("/transporter-lanes/:id", async (req,res) => {const item=await GlobalTransporterLane.findByIdAndUpdate(req.params.id,{$set:{status:"INACTIVE"}},{new:true});if(!item)return fail(res,"Transporter lane not found",404);return ok(res,item,"Transporter lane deactivated");});
+router.delete("/transporter-lanes/:id", async (req,res) => {const item=await GlobalTransporterLane.findById(req.params.id);if(!item)return fail(res,"Transporter lane not found",404);if(await Transporter.exists({globalTransporterId:item.globalTransporterId}))return fail(res,"Lane belongs to a transporter linked to a company",409);await item.deleteOne();return ok(res,{deleted:true},"Transporter lane deleted");});
 
 // ------------------------- OTHER MASTER CRUD -------------------------
 function selectedIds(req){
@@ -673,11 +674,9 @@ function addBulkMaster(path, Model, cfg={}){
     if(cfg.disableDelete)return fail(res,"Bulk delete is disabled for this MASTER",409);
     const filter=selectedIds(req); if(!filter)return fail(res,"Select at least one record",400);
     if(cfg.protectLocked)filter.locked={$ne:true};
-    const result=cfg.softDelete
-      ? await Model.updateMany(filter,{$set:{status:"INACTIVE"}})
-      : await Model.deleteMany(filter);
-    const count=cfg.softDelete?result.modifiedCount:result.deletedCount;
-    return ok(res,{deleted:count,soft:Boolean(cfg.softDelete)},`${count} record(s) ${cfg.softDelete?"deactivated":"deleted"}`);
+    const result=await Model.deleteMany(filter);
+    const count=result.deletedCount;
+    return ok(res,{deleted:count},`${count} record(s) deleted`);
   });
 }
 

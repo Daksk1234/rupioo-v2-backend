@@ -35,10 +35,12 @@ router.put('/activities/:id',safe(async(req,res)=>{
 }));
 router.delete('/activities/:id',safe(async(req,res)=>{
   if(!access(req,res,'delete'))return;
-  const row=await GenericRecord.findOneAndUpdate({...activityScope(req.auth.tenantKey),_id:req.params.id},{$set:{status:'INACTIVE',updatedBy:req.auth.sub}},{new:true});
-  if(!row)return fail(res,'Activity not found',404);
-  await PriceDiscountRule.updateMany({tenantKey:req.auth.tenantKey,activityId:String(row._id)},{$set:{status:'INACTIVE'}});
-  return ok(res,row,'Activity and its promotions deactivated');
+  const tenantKey=req.auth.tenantKey,filter={...activityScope(tenantKey),_id:req.params.id};
+  const row=await GenericRecord.findOne(filter);if(!row)return fail(res,'Activity not found',404);
+  const rules=await PriceDiscountRule.find({tenantKey,activityId:String(row._id)}).lean();
+  if(await GenericRecord.exists({tenantKey,app:'dms',resource:'invoice-promotion-rewards','data.ruleCode':{$in:rules.map(r=>r.code)}}))return fail(res,'Activity has reward history and cannot be permanently deleted',409);
+  await PriceDiscountRule.deleteMany({tenantKey,activityId:String(row._id)});
+  await row.deleteOne();return ok(res,{deleted:true},'Activity and its promotions permanently deleted');
 }));
 router.post('/',safe(async(req,res)=>{
   if(!access(req,res,'create'))return;
@@ -62,9 +64,10 @@ router.put('/:id',safe(async(req,res)=>{
 }));
 router.delete('/:id',safe(async(req,res)=>{
   if(!access(req,res,'delete'))return;
-  const row=await PriceDiscountRule.findOneAndUpdate({_id:req.params.id,tenantKey:req.auth.tenantKey,'target.source':'DMS_FINAL',activityId:{$exists:true,$nin:['',null]}},{$set:{status:'INACTIVE'}},{new:true});
-  if(!row)return fail(res,'Promotion not found',404);
-  return ok(res,row,'Promotion deactivated');
+  const tenantKey=req.auth.tenantKey,filter={_id:req.params.id,tenantKey,'target.source':'DMS_FINAL',activityId:{$exists:true,$nin:['',null]}};
+  const row=await PriceDiscountRule.findOne(filter);if(!row)return fail(res,'Promotion not found',404);
+  if(await GenericRecord.exists({tenantKey,app:'dms',resource:'invoice-promotion-rewards','data.ruleCode':row.code}))return fail(res,'Promotion has reward history and cannot be permanently deleted',409);
+  await row.deleteOne();return ok(res,{deleted:true},'Promotion permanently deleted');
 }));
 router.get('/achievement',safe(async(req,res)=>{
   if(!access(req,res,'view'))return;

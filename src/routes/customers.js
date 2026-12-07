@@ -962,7 +962,7 @@ async function protectedCustomerGlobalIds(tenantKey, links = []) {
   return protectedIds;
 }
 
-async function deactivateCustomerLinks(
+async function hardDeleteCustomerLinks(
   req,
   links = [],
   action = "BULK_DEACTIVATED",
@@ -988,20 +988,9 @@ async function deactivateCustomerLinks(
     }));
   let modifiedCount = 0;
   if (deletableIds.length) {
-    const result = await CustomerLink.updateMany(
-      {
-        tenantKey: req.auth.tenantKey,
-        globalCustomerId: { $in: deletableIds },
-        status: { $ne: "DEACTIVATED" },
-      },
-      {
-        $set: { status: "DEACTIVATED" },
-        $push: {
-          approvalHistory: { action, by: req.auth.sub, at: new Date() },
-        },
-      },
-    );
-    modifiedCount = Number(result.modifiedCount || 0);
+    const result = await CustomerLink.deleteMany({tenantKey:req.auth.tenantKey,globalCustomerId:{$in:deletableIds}});
+    modifiedCount = Number(result.deletedCount || 0);
+    await GlobalCustomer.updateMany({hiddenId:{$in:deletableIds}},{$pull:{linkedTenants:{tenantKey:req.auth.tenantKey}}});
   }
   return { modifiedCount, protectedRows, deletableIds };
 }
@@ -1864,7 +1853,6 @@ router.post("/bulk-delete", async (req, res) => {
   const filter = {
     tenantKey: req.auth.tenantKey,
     globalCustomerId: { $in: ids },
-    status: { $ne: "DEACTIVATED" },
   };
   await customerHierarchyFilter(req, filter);
   const visible = await CustomerLink.find(filter)
@@ -1880,16 +1868,16 @@ router.post("/bulk-delete", async (req, res) => {
         deleted: 0,
         protected: 0,
         notVisible: ids.length,
-        soft: true,
+        soft: false,
       },
       "No active selected customers were available to delete",
     );
-  const outcome = await deactivateCustomerLinks(
+  const outcome = await hardDeleteCustomerLinks(
     req,
     visible,
     "BULK_DEACTIVATED",
   );
-  const message = `${outcome.modifiedCount} customer(s) deleted from the active list${outcome.protectedRows.length ? `; ${outcome.protectedRows.length} protected because they are used in transactions` : ""}`;
+  const message = `${outcome.modifiedCount} customer(s) permanently deleted from this company${outcome.protectedRows.length ? `; ${outcome.protectedRows.length} protected because they are used in transactions` : ""}`;
   return ok(
     res,
     {
@@ -1898,7 +1886,7 @@ router.post("/bulk-delete", async (req, res) => {
       protected: outcome.protectedRows.length,
       protectedCustomers: outcome.protectedRows,
       notVisible: Math.max(0, ids.length - visible.length),
-      soft: true,
+      soft: false,
     },
     message,
   );
@@ -1909,7 +1897,6 @@ router.post("/delete-all", async (req, res) => {
     return fail(res, "Customer delete permission required", 403);
   const filter = {
     tenantKey: req.auth.tenantKey,
-    status: { $ne: "DEACTIVATED" },
   };
   await customerHierarchyFilter(req, filter);
   const visible = await CustomerLink.find(filter)
@@ -1920,15 +1907,15 @@ router.post("/delete-all", async (req, res) => {
   if (!visible.length)
     return ok(
       res,
-      { requested: 0, deleted: 0, protected: 0, soft: true },
+      { requested: 0, deleted: 0, protected: 0, soft: false },
       "No active customers to delete",
     );
-  const outcome = await deactivateCustomerLinks(
+  const outcome = await hardDeleteCustomerLinks(
     req,
     visible,
     "DELETE_ALL_DEACTIVATED",
   );
-  const message = `${outcome.modifiedCount} customer(s) deleted from the active list${outcome.protectedRows.length ? `; ${outcome.protectedRows.length} protected because they are used in transactions` : ""}`;
+  const message = `${outcome.modifiedCount} customer(s) permanently deleted from this company${outcome.protectedRows.length ? `; ${outcome.protectedRows.length} protected because they are used in transactions` : ""}`;
   return ok(
     res,
     {
@@ -1936,7 +1923,7 @@ router.post("/delete-all", async (req, res) => {
       deleted: outcome.modifiedCount,
       protected: outcome.protectedRows.length,
       protectedCustomers: outcome.protectedRows,
-      soft: true,
+      soft: false,
     },
     message,
   );
@@ -2794,12 +2781,6 @@ router.delete("/:globalId", async (req, res) => {
     );
   if (!(await canSeeCustomer(req, link)))
     return fail(res, "Customer is outside your department hierarchy", 403);
-  if (link.status === "DEACTIVATED")
-    return ok(
-      res,
-      { deleted: 0, alreadyDeleted: true, soft: true },
-      "Customer is already deleted from the active list",
-    );
   const protectedIds = await protectedCustomerGlobalIds(req.auth.tenantKey, [
     link.toObject ? link.toObject() : link,
   ]);
@@ -2809,19 +2790,13 @@ router.delete("/:globalId", async (req, res) => {
       `${link.localName || "Party"} (${link.partyType || "PARTY"}) is used in invoices, receipts, payments or ledger and is protected from deletion. Edit/deactivate transaction-independent fields instead.`,
       409,
     );
-  link.status = "DEACTIVATED";
-  link.approvalHistory.push({
-    action: "DEACTIVATED",
-    by: req.auth.sub,
-    at: new Date(),
-    remarks: cleanText(req.body?.remarks),
-  });
-  await link.save();
+  await link.deleteOne();
+  await GlobalCustomer.updateOne({hiddenId:link.globalCustomerId},{$pull:{linkedTenants:{tenantKey:req.auth.tenantKey}}});
   return ok(
     res,
     {
       deleted: 1,
-      soft: true,
+      soft: false,
       customer: {
         globalCustomerId: link.globalCustomerId,
         localName: link.localName,

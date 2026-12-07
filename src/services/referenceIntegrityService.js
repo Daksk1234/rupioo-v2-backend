@@ -31,13 +31,8 @@ export async function tenantFinancialYears(tenantKey) {
 }
 
 async function addDistinct(set, Model, path, filter) {
-  try {
-    const values = await Model.distinct(path, filter);
-    for (const value of values || []) if (str(value)) set.add(str(value));
-  } catch {
-    // A historical FY database may pre-date a newer collection/schema. Treat it
-    // as having no matching reference rather than making master maintenance fail.
-  }
+  const values = await Model.distinct(path, filter);
+  for (const value of values || []) if (str(value)) set.add(str(value));
 }
 
 export async function referencedProductIds(tenantKey, ids = []) {
@@ -72,12 +67,15 @@ export async function referencedProductIds(tenantKey, ids = []) {
   }
 
   for (const financialYear of await tenantFinancialYears(tenantKey)) {
-    const { SalesInvoice, PurchaseInvoice, StockMovement, Expense } = financialModels(tenantKey, financialYear);
+    const { SalesInvoice, PurchaseInvoice, StockMovement, Expense, SalesOrder, Challan, CreditNote } = financialModels(tenantKey, financialYear);
     await Promise.all([
       addDistinct(found, SalesInvoice, "items.productId", { tenantKey, "items.productId": { $in: wanted } }),
       addDistinct(found, PurchaseInvoice, "items.productId", { tenantKey, "items.productId": { $in: wanted } }),
       addDistinct(found, StockMovement, "productId", { tenantKey, productId: { $in: wanted } }),
       addDistinct(found, Expense, "productId", { tenantKey, productId: { $in: wanted } }),
+      addDistinct(found, SalesOrder, "items.productId", { tenantKey, "items.productId": { $in: wanted } }),
+      addDistinct(found, Challan, "items.productId", { tenantKey, "items.productId": { $in: wanted } }),
+      addDistinct(found, CreditNote, "items.productId", { tenantKey, "items.productId": { $in: wanted } }),
     ]);
   }
   return found;
@@ -103,7 +101,7 @@ export async function referencedPartyIds(tenantKey, ids = []) {
   }
 
   for (const financialYear of await tenantFinancialYears(tenantKey)) {
-    const { SalesInvoice, PurchaseInvoice, Receipt, Payment, LedgerEntry, Expense } = financialModels(tenantKey, financialYear);
+    const { SalesInvoice, PurchaseInvoice, Receipt, Payment, LedgerEntry, Expense, SalesOrder, Challan, ChallanReceipt, CreditNote } = financialModels(tenantKey, financialYear);
     await Promise.all([
       addDistinct(found, SalesInvoice, "customerGlobalId", { tenantKey, customerGlobalId: { $in: wanted } }),
       addDistinct(found, PurchaseInvoice, "supplierGlobalId", { tenantKey, supplierGlobalId: { $in: wanted } }),
@@ -111,6 +109,8 @@ export async function referencedPartyIds(tenantKey, ids = []) {
       addDistinct(found, Payment, "partyGlobalId", { tenantKey, partyGlobalId: { $in: wanted } }),
       addDistinct(found, LedgerEntry, "partyGlobalId", { tenantKey, partyGlobalId: { $in: wanted } }),
       addDistinct(found, Expense, "customerGlobalId", { tenantKey, customerGlobalId: { $in: wanted } }),
+      ...[SalesOrder,Challan,ChallanReceipt,CreditNote].map(Model=>addDistinct(found,Model,"customerGlobalId",{tenantKey,customerGlobalId:{$in:wanted}})),
+      addDistinct(found,CreditNote,"partyGlobalId",{tenantKey,partyGlobalId:{$in:wanted}}),
     ]);
   }
   return found;

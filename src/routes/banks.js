@@ -1,3 +1,4 @@
+import {tenantFinancialYears} from "../services/referenceIntegrityService.js";
 import { parseBookDate } from "../utils/bookDate.js";
 import {loadFinancialPartyUsers} from "../services/financialPartyMaster.js";
 import { buildBookMonthSummary } from "../services/bookMonthSummary.js";
@@ -8,7 +9,7 @@ import {loadBankJournalRows} from '../services/bankJournalProjection.js';
 import express from "express";
 import multer from "multer";
 import crypto from "crypto";
-import { BankAccount, CompanyLedger, CompanyProfile, CustomerLink, GlobalCustomer, User } from "../models/index.js";
+import { BankAccount, CompanyLedger, CompanyProfile, CustomerLink, GlobalCustomer, User, GenericRecord } from "../models/index.js";
 import { requireAuth } from "../middleware/auth.js";
 import { ok, fail } from "../utils/http.js";
 import { makeId } from "../utils/ids.js";
@@ -1656,10 +1657,21 @@ router.put("/:id", async (req,res)=>{
 });
 
 router.delete("/:id", async (req,res)=>{
-  const row=await BankAccount.findOne({_id:req.params.id,tenantKey:req.auth.tenantKey,status:{$ne:"DELETED"}}); if(!row)return fail(res,"Bank account not found",404);
-  row.status="DELETED";row.isPrimary=false;row.deletedAt=new Date();row.deletedBy=req.auth.sub;row.updatedBy=req.auth.sub;await row.save();
-  await CompanyLedger.updateMany({tenantKey:req.auth.tenantKey,ownerType:"BANK_ACCOUNT",ownerId:row.bankAccountId},{$set:{status:"INACTIVE"}});
-  return ok(res,{id:row._id},"Bank account deleted safely");
+  if(!isAdminAuth(req.auth))return fail(res,"Superadmin access required",403);
+  const tenantKey=req.auth.tenantKey,row=await BankAccount.findOne({_id:req.params.id,tenantKey});if(!row)return fail(res,"Bank account not found",404);
+  const bankAccountId=row.bankAccountId,ledgerFilter={tenantKey,ownerType:"BANK_ACCOUNT",ownerId:bankAccountId};
+  const ledgers=await CompanyLedger.find(ledgerFilter).lean();
+  const ledgerIds=ledgers.map(x=>x.ledgerId).filter(Boolean);
+  if(Number(row.openingBalance||0)||(row.openingBalances||[]).some(x=>Number(x.amount||0)))return fail(res,"Bank has a non-zero opening balance; reconcile it first",409);
+  if(await GenericRecord.exists({tenantKey,$or:[{"data.bankAccountId":bankAccountId},{"data.bankAccountId":String(row._id)}]}))return fail(res,"Bank account has linked operational records",409);
+  for(const fy of await tenantFinancialYears(tenantKey)){
+    const m=financialModels(tenantKey,fy),f={tenantKey,bankAccountId};
+    const checks=await Promise.all([m.LedgerEntry.exists({tenantKey,$or:[{bankAccountId},{ledgerId:{$in:ledgerIds}}]}),m.Receipt.exists(f),m.Payment.exists(f),m.BankStatementRow.exists(f),m.BankStatementImport.exists(f),m.BookCorrection.exists(f),m.ContraVoucher.exists(f),m.BankTransfer.exists({tenantKey,$or:[{fromBankAccountId:bankAccountId},{toBankAccountId:bankAccountId}]})]);
+    if(checks.some(Boolean))return fail(res,`Bank account is used in ${fy}; cannot permanently delete`,409);
+  }
+  await CompanyLedger.deleteMany(ledgerFilter);
+  await row.deleteOne();
+  return ok(res,{id:row._id,deleted:true},"Bank account permanently deleted");
 });
 
 export default router;

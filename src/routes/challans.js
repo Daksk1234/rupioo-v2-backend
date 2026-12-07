@@ -78,12 +78,12 @@ async function ledgerStatement(req,query=req.query){
 router.get("/ledger/statement",check("view"),guard(async(req,res)=>ok(res,await ledgerStatement(req))));
 router.get("/ledger/export.xlsx",check("download"),guard(async(req,res)=>{
   const d=await ledgerStatement(req),s=d.summary;
-  const rows=[["CHALLAN LEDGER — OPERATIONAL SETTLEMENT REGISTER (NOT GENERAL LEDGER)"],[d.company.companyName||""],[d.entity.name,d.financialYear],["Date","Particular","Voucher Type","Voucher No","Debit","Credit","Balance"],["","Opening Balance","","",s.openingDebit,s.openingCredit,`${s.openingDebit||s.openingCredit} ${s.openingDebit?"DR":s.openingCredit?"CR":""}`],...d.rows.map(r=>[new Date(r.date).toISOString().slice(0,10),r.particular,r.voucherType,r.voucherNo,r.debit,r.credit,`${r.runningBalance} ${r.runningBalanceType}`]),["","Closing Balance","","","","",`${s.actualClosingBalance} ${s.actualClosingType}`],["","Total for Period","","",s.totalDebit,s.totalCredit,""]];
+  const rows=[["CHALLAN LEDGER — OPERATIONAL SETTLEMENT REGISTER (NOT GENERAL LEDGER)"],[d.entity.name,d.financialYear],["Date","Particular","Voucher Type","Voucher No","Debit","Credit","Balance"],["","Opening Balance","","",s.openingDebit,s.openingCredit,`${s.openingDebit||s.openingCredit} ${s.openingDebit?"DR":s.openingCredit?"CR":""}`],...d.rows.map(r=>[new Date(r.date).toISOString().slice(0,10),r.particular,r.voucherType,r.voucherNo,r.debit,r.credit,`${r.runningBalance} ${r.runningBalanceType}`]),["","Closing Balance","","","","",`${s.actualClosingBalance} ${s.actualClosingType}`],["","Total for Period","","",s.totalDebit,s.totalCredit,""]];
   const wb=XLSX.utils.book_new(),ws=XLSX.utils.aoa_to_sheet(rows);ws["!cols"]=[{wch:14},{wch:36},{wch:16},{wch:24},{wch:18},{wch:16},{wch:18}];XLSX.utils.book_append_sheet(wb,ws,"Challan Ledger");
   res.set("Content-Type","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");res.set("Content-Disposition",`attachment; filename="Challan_Ledger_${d.financialYear}.xlsx"`);return res.send(XLSX.write(wb,{type:"buffer",bookType:"xlsx"}));
 }));
 router.get("/ledger/pdf",check("download"),guard(async(req,res)=>{
-  const d=await ledgerStatement(req);const pdf=await buildLedgerPdf({company:d.company,customer:{localName:d.entity.name},financialYear:d.financialYear,entries:d.rows,summary:d.summary,challan:true});
+  const d=await ledgerStatement(req);const pdf=await buildLedgerPdf({customer:{localName:d.entity.name},financialYear:d.financialYear,entries:d.rows,summary:d.summary,challan:true});
   res.set("Content-Type","application/pdf");res.set("Content-Disposition",`inline; filename="Challan_Ledger_${d.financialYear}.pdf"`);return res.send(pdf);
 }));
 router.post("/ledger/email",check("download"),guard(async(req,res)=>{
@@ -92,7 +92,7 @@ router.post("/ledger/email",check("download"),guard(async(req,res)=>{
   const party=await CustomerLink.findOne({tenantKey:req.auth.tenantKey,globalCustomerId:clean(req.body?.entityId)}).select("contacts").lean();
   const contacts=party?.contacts||[],to=clean(contacts.find(c=>c.primary&&c.email)?.email||contacts.find(c=>c.email)?.email);
   if(!to||!/^\S+@[^\s@]+\.[^\s@]+$/.test(to)||/[;,]/.test(to))throw invalid("Selected party has no valid registered email");
-  const pdf=await buildLedgerPdf({company:d.company,customer:{localName:d.entity.name},financialYear:d.financialYear,entries:d.rows,summary:d.summary,challan:true});
+  const pdf=await buildLedgerPdf({customer:{localName:d.entity.name},financialYear:d.financialYear,entries:d.rows,summary:d.summary,challan:true});
   await sendBusinessEmail({to,subject:`Challan Ledger - ${d.financialYear}`,text:`Please find attached the operational challan and settlement statement for ${d.entity.name}. This is not a tax invoice or an accounting statement.`,attachments:[{filename:`Challan_Ledger_${d.financialYear}.pdf`,content:pdf,contentType:"application/pdf"}]});
   return ok(res,{to},"Challan ledger emailed");
 }));
@@ -270,7 +270,6 @@ router.get("/:id/pdf",(req,res,next)=>check(req.query.download==="1"?"download":
   const c=await Challan.findOne({_id:req.params.id,tenantKey,financialYear}).lean();if(!c)throw invalid("Challan not found",404);
   const doc=new PDFDocument({size:"A4",margin:42,bufferPages:true});
   res.set("Content-Type","application/pdf");res.set("Content-Disposition",`${req.query.download==="1"?"attachment":"inline"}; filename="${c.challanNo.replace(/[^A-Za-z0-9-]/g,"-")}.pdf"`);doc.pipe(res);
-  doc.fontSize(16).text(c.companyNameSnapshot||"",{align:"center"});doc.fontSize(20).text("STOCK CHALLAN",{align:"center"});doc.fontSize(10).text("INTERNAL STOCK MOVEMENT - NOT A TAX INVOICE",{align:"center"});doc.moveDown();
   if(c.status==="CANCELLED")doc.fontSize(16).text("CANCELLED");
   doc.fontSize(11).text(`DATE: ${new Date(c.date).toISOString().slice(0,10)}`).text(`PARTY NAME: ${c.customerNameSnapshot}`).text(`CHALLAN NO: ${c.challanNo}`).moveDown();
   const widths=[34,177,67,67,75,90], left=42, bottom=790;

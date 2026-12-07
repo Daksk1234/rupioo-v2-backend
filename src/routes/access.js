@@ -20,7 +20,7 @@ import { eligibleUsersForDepartment, getAssignmentOptions, reconcilePincodeAssig
 import { DEFAULT_TALLY_ACCOUNT_TYPES, ensureDefaultTallyAccountTypes } from "../config/defaultTallyAccountTypes.js";
 import { DEFAULT_LEDGER_LIBRARY, flattenLedgerLibrary, normalizeLedgerLibraryName } from "../config/defaultLedgerLibrary.js";
 import { defaultRoleTemplates, MASTER_TEMPLATE_TENANT } from "../config/defaultRoleTemplates.js";
-import { tenantFinancialYears, userReferenceDetails } from "../services/referenceIntegrityService.js";
+import { tenantFinancialYears, userReferenceDetails, referencedPartyIds } from "../services/referenceIntegrityService.js";
 import { resolveBankDetails } from "../services/ifscMasterService.js";
 import { buildLeadAssignmentPlan, reassignOpenLeadsForPincodes } from "../services/leadAssignmentService.js";
 import { autoAssignCustomersByPincode } from "../services/customerAssignmentService.js";
@@ -777,9 +777,9 @@ router.put("/designations/:id", async (req,res) => {
 
 router.delete("/designations/:id", async (req,res) => {
   if(req.auth.role!=="MASTER") return fail(res,"MASTER access required",403);
-  const row=await DesignationTemplate.findOneAndUpdate({_id:req.params.id,tenantKey:MASTER_DESIGNATION_TENANT},{status:"INACTIVE"},{new:true});
+  const row=await DesignationTemplate.findOneAndDelete({_id:req.params.id,tenantKey:MASTER_DESIGNATION_TENANT});
   if(!row)return fail(res,"Designation template not found",404);
-  return ok(res,{id:row._id,status:row.status},"Designation template deactivated");
+  return ok(res,{id:row._id,status:row.status},"Designation template deleted");
 });
 
 router.post("/designations/bulk-upload", upload.single("file"), async (req,res) => {
@@ -847,10 +847,10 @@ router.put("/branches/:id", async (req,res) => {
   const row=await BranchOffice.findOneAndUpdate(filter,payload,{new:true,runValidators:true});if(!row)return fail(res,"Branch not found",404);return ok(res,row,"Branch updated");
 });
 router.delete("/branches/:id", async (req,res) => {
-  if(!["SUPERADMIN","MASTER"].includes(req.auth.role))return fail(res,"Only SUPERADMIN or MASTER can deactivate a branch",403);
+  if(!["SUPERADMIN","MASTER"].includes(req.auth.role))return fail(res,"Only SUPERADMIN or MASTER can delete a branch",403);
   const filter={_id:req.params.id};if(req.auth.role!=="MASTER")filter.tenantKey=req.auth.tenantKey;
-  const inUse=await User.countDocuments({tenantKey:req.auth.tenantKey,branchId:req.params.id,status:"ACTIVE"});if(inUse)return fail(res,"This branch has active users. Move them to another branch first.",409);
-  const row=await BranchOffice.findOneAndUpdate(filter,{status:"INACTIVE",updatedBy:req.auth.sub},{new:true});if(!row)return fail(res,"Branch not found",404);return ok(res,{id:row._id,status:row.status},"Branch deactivated");
+  const inUse=await User.countDocuments({branchId:req.params.id,...(req.auth.role!=="MASTER"?{tenantKey:req.auth.tenantKey}:{})});if(inUse)return fail(res,"This branch has users. Move them to another branch first.",409);
+  const row=await BranchOffice.findOneAndDelete(filter);if(!row)return fail(res,"Branch not found",404);return ok(res,{id:row._id,status:row.status},"Branch deleted");
 });
 
 router.get("/roles", async (req,res) => {
@@ -1160,7 +1160,7 @@ router.post("/users/bulk-delete",async(req,res)=>{
  if(!canManageAccess(req))return fail(res,"Access administration permission required",403);
  const rows=await User.find({tenantKey:req.auth.tenantKey,_id:{$in:req.body.selection?.ids||[]},role:req.body.kind==="ledgers"?"LEDGER_ACCOUNT":{$ne:"LEDGER_ACCOUNT"}}).sort({ledgerNodeLevel:-1}).lean();
  let deleted=0,protectedCount=0;const errors=[];
- for(const row of rows){if(protectedPerson(row)){protectedCount++;continue}try{await invokeUserHandler(deactivateAccessUser,req,{}, {id:String(row._id)});deleted++}catch(e){errors.push({row:row.name,error:e.message})}}
+ for(const row of rows){if(protectedPerson(row)){protectedCount++;continue}try{await invokeUserHandler(hardDeleteAccessUser,req,{}, {id:String(row._id)});deleted++}catch(e){errors.push({row:row.name,error:e.message})}}
  return ok(res,{deleted,protected:protectedCount,invalid:errors.length,errors});
 });
 
@@ -2024,7 +2024,7 @@ async function updateAccessUser(req,res) {
 }
 router.put("/users/:id",updateAccessUser);
 
-async function deactivateAccessUser(req,res) {
+async function hardDeleteAccessUser(req,res) {
   if(!canManageAccess(req)) return fail(res,"Access administration permission required",403);
   const filter={_id:req.params.id};
   if(req.auth.role!=="MASTER")filter.tenantKey=req.auth.tenantKey;
@@ -2033,15 +2033,18 @@ async function deactivateAccessUser(req,res) {
   if(String(user._id)===String(req.auth.sub))return fail(res,"You cannot delete the user account you are currently signed in with",409);
   if(String(user.role||"").toUpperCase()==="SUPERADMIN")return fail(res,"SUPERADMIN accounts must be managed from Superadmin administration, not User Master",409);
   if(user.systemManaged===true)return fail(res,"System-created accounts cannot be deleted",409);
-  if(user.role==="LEDGER_ACCOUNT"&&await User.exists({tenantKey:user.tenantKey,parentLedgerAccountId:user._id,status:"ACTIVE"}))return fail(res,"Deactivate child accounts before their parent group",409);
-  user.status="INACTIVE";user.loginEnabled=false;await user.save();
+  if(user.role==="LEDGER_ACCOUNT"&&await User.exists({tenantKey:user.tenantKey,parentLedgerAccountId:user._id}))return fail(res,"Delete or move child accounts before their parent group",409);
+  const references=await userReferenceDetails(user.tenantKey,String(user._id));
+  if(references.length)return fail(res,`User is referenced by ${references.slice(0,5).join(", ")}; cannot delete`,409);
+  if(user.role==="LEDGER_ACCOUNT"&&(await referencedPartyIds(user.tenantKey,[String(user._id),`USER:${user._id}`,`LEDGER:${user._id}`])).size)return fail(res,"Ledger account is used in financial transactions",409);
+  await user.deleteOne();
   const userId=String(user._id);
   await CustomerLink.updateMany({tenantKey:user.tenantKey,salespersonId:userId},{$set:{salespersonId:""}});
   await PincodeAssignment.updateMany({tenantKey:user.tenantKey,userIds:user._id},{$pull:{userIds:user._id}});
   if(user.departmentId)await reconcilePincodeAssignmentsForDepartment(user.tenantKey,String(user.departmentId),CustomerLink);
-  return ok(res,{id:userId,deleted:true,deactivated:true},"User deactivated");
+  return ok(res,{id:userId,deleted:true},"User permanently deleted");
 }
-router.delete("/users/:id",deactivateAccessUser);
+router.delete("/users/:id",hardDeleteAccessUser);
 
 router.post("/users/:id/reset-password", async (req,res) => {
   if(!canManageAccess(req)) return fail(res,"Access administration permission required",403);
@@ -2336,10 +2339,11 @@ router.delete("/departments/:id", async (req,res) => {
     ]});
     if(users)return fail(res,"Move existing users to another Department before deleting this Department",409);
     await Role.updateMany({tenantKey:req.auth.tenantKey,departmentId:row._id},{$unset:{departmentId:1},$set:{hierarchyOrder:0}});
-    await PincodeAssignment.updateMany({tenantKey:req.auth.tenantKey,departmentId:row._id},{$set:{status:"INACTIVE",userIds:[]}});
+    await PincodeAssignment.deleteMany({tenantKey:req.auth.tenantKey,departmentId:row._id});
   }else if(row.tenantKey!==MASTER_DEPARTMENT_TENANT)return fail(res,"MASTER Department not found",404);
-  row.status="INACTIVE";row.updatedBy=req.auth.sub;await row.save();
-  return ok(res,{id:row._id,status:row.status},"Department deactivated");
+  if(await Role.exists({departmentId:row._id})||await User.exists({departmentId:row._id})||await PincodeAssignment.exists({departmentId:row._id}))return fail(res,"Department is still assigned to roles or users",409);
+  await row.deleteOne();
+  return ok(res,{id:row._id,deleted:true},"Department deleted");
 });
 
 // Roles are created first from Role Management. This page then assigns those
@@ -2702,13 +2706,13 @@ router.post("/pincode-assignments", async (req,res) => {
 
 router.delete("/pincode-assignments/:id", async (req,res) => {
   if(!canManageAccess(req))return fail(res,"Access administration permission required",403);
-  const tenantKey=await tenantFilter(req);const row=await PincodeAssignment.findOneAndUpdate({_id:req.params.id,tenantKey},{$set:{status:"INACTIVE",updatedBy:req.auth.sub}},{new:true});if(!row)return fail(res,"Pincode assignment not found",404);
+  const tenantKey=await tenantFilter(req);const row=await PincodeAssignment.findOneAndDelete({_id:req.params.id,tenantKey});if(!row)return fail(res,"Pincode assignment not found",404);
   const options=await getAssignmentOptions(tenantKey,row.pincode);
   if(options.users.length===0)await CustomerLink.updateMany({tenantKey,"addresses.pincode":row.pincode},{$set:{salespersonId:""}});
   else if(options.users.length===1)await CustomerLink.updateMany({tenantKey,"addresses.pincode":row.pincode},{$set:{salespersonId:options.users[0]._id}});
   else {const allowed=options.users.map(u=>u._id);await CustomerLink.updateMany({tenantKey,"addresses.pincode":row.pincode,salespersonId:{$nin:allowed}},{$set:{salespersonId:""}});}
   const leadReassignment=await reassignOpenLeadsForPincodes(tenantKey,[row.pincode],req.auth.sub);
-  return ok(res,{id:row._id,status:row.status,leadReassignment},"Pincode assignment removed");
+  return ok(res,{id:row._id,deleted:true,leadReassignment},"Pincode assignment removed");
 });
 
 router.get("/assignment-options", async (req,res) => {

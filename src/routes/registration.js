@@ -349,6 +349,7 @@ router.post("/superadmin", async (req, res) => {
     const subscriptionEndAt = addBillingPeriod(subscriptionStartAt, billingCycle, 1);
 
     createdProfile = await CompanyProfile.create({
+      eInvoiceEnabled: req.body.eInvoiceEnabled === true,
       tenantKey,
       companyName,
       tradeName,

@@ -15,25 +15,28 @@ import {buildHsnRows} from "../src/services/masterInvoicePdfService.js";
 import {buildHsnReport, buildGstr1} from "../src/services/gstReportsService.js";
 
 const {roundMoney, calculateInvoiceLine, buildInvoiceTaxSummary, savedInvoiceBasicRate} = serverMath;
-const query = value => ({select(){return this;}, sort(){return this;}, lean:async()=>value,
+const query = value => ({select(){return this;}, sort(){return this;}, limit(){return this;}, lean:async()=>value,
   then(resolve, reject){return Promise.resolve(value).then(resolve, reject);}});
 
 function fixture(t, hsnRows = []) {
   const tenantKey = "INVOICE_CALCULATION_TEST", financialYear = "2026-27";
   const auth = {tenantKey, role:"SUPERADMIN", sub:"admin"};
-  const product = {_id:"PRODUCT", name:"Product", hsnCode:"4411", gstRate:18, currentStock:1000000, mrp:118, salePrice:100};
+  const product = {_id:"PRODUCT", name:"Product", hsnCode:"4411", gstRate:18, currentStock:1000000, openingStock:1000000, warehouseId:"WAREHOUSE", mrp:118, salePrice:100};
   const party = {globalCustomerId:"PARTY", systemKey:"CASH", localName:"CASH", paymentType:"CASH", status:"ACTIVE", addresses:[{type:"BILLING", state:"Assam"}]};
   t.mock.method(Hsn,"find",()=>query(hsnRows));
   t.mock.method(Product, "find", ()=>query([product]));
   t.mock.method(CompanyProfile, "findOne", ()=>query({gstin:"18ABCDE1234F1Z5", state:"Assam", city:"Guwahati"}));
   t.mock.method(CustomerLink, "findOne", ()=>query(party));
   t.mock.method(GenericRecord, "findOne", ()=>query({_id:"WAREHOUSE", title:"Main"}));
+  t.mock.method(GenericRecord, "find", ()=>query([{_id:"WAREHOUSE", title:"Main"}]));
   t.mock.method(PriceDiscountRule, "find", ()=>query([]));
   t.mock.method(Target, "findOne", ()=>query(null));
   t.mock.method(CompanyTargetPlan,'findOne',()=>query(null));
   const models = financialModels(tenantKey, financialYear);
-  t.mock.method(models.SalesInvoice, "aggregate", async()=>[]);
-  t.mock.method(models.PurchaseInvoice, "aggregate", async()=>[]);
+  const aggregate = () => Object.assign(Promise.resolve([]), {allowDiskUse(){return this;}});
+  t.mock.method(models.SalesInvoice, "aggregate", aggregate);
+  t.mock.method(models.PurchaseInvoice, "aggregate", aggregate);
+  t.mock.method(models.Challan, "aggregate", aggregate);
   const base = {financialYear, date:"2026-11-27", customerGlobalId:"PARTY", supplierGlobalId:"PARTY", warehouseId:"WAREHOUSE", purchaseType:"GST"};
   return {auth, base, models, product,party};
 }

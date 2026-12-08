@@ -115,6 +115,7 @@ export function fyModels(db) {
   salesInvoiceSchema.index({ tenantKey: 1, financialYear: 1, status: 1, customerGlobalId: 1, date: -1 });
 
   const purchaseInvoiceSchema = new Schema({
+    eInvoice: { status: {type:String,enum:["NOT_GENERATED","PENDING","GENERATED","CANCELLED"]}, irn:String, ackNo:String, ackDate:Date, signedQrPayload:String },
     tenantKey: { type: String, index: true }, financialYear: { type: String, index: true }, invoiceNo: { type:String, index:true }, date: { type: Date, index: true },
     supplierGlobalId: String, supplierNameSnapshot: String, supplierGstinSnapshot: String, purchaseType: String,
     gstType: String, regionType: String, companyGstinSnapshot: String, companyStateCode: String, supplierStateCode: String, cgstTotal: Number, sgstTotal: Number, igstTotal: Number,
@@ -368,6 +369,7 @@ export function fyModels(db) {
   }, { _id: false });
 
   const salesOrderSchema = new Schema({
+    eInvoice: { status: {type:String,enum:["NOT_GENERATED","PENDING","GENERATED","CANCELLED"]}, irn:String, ackNo:String, ackDate:Date, signedQrPayload:String },
     tenantKey: { type: String, index: true }, financialYear: { type: String, index: true }, orderNo: { type: String, index: true }, date: { type: Date, index: true },
     customerGlobalId: { type: String, index: true }, customerNameSnapshot: String, salespersonId: { type: String, index: true },
     // Legacy/single-warehouse snapshot plus product-level routing in items[].

@@ -2982,6 +2982,11 @@ router.put("/superadmins/:id", async (req,res) => {
     return fail(res,`Current plan allows maximum ${branchLimit} branch(es)`,409);
   }
 
+  if (req.body.eInvoiceEnabled !== undefined) {
+    if (typeof req.body.eInvoiceEnabled !== "boolean") return fail(res, "E-Invoice Applicable must be YES or NO", 400);
+    profile.eInvoiceEnabled = req.body.eInvoiceEnabled;
+  }
+
   profile.companyName=String(req.body.companyName ?? profile.companyName).trim();
   profile.tradeName=String(req.body.tradeName ?? profile.tradeName ?? "").trim();
   profile.mobile=digits(req.body.mobile ?? profile.mobile).slice(-10);
@@ -3308,6 +3313,7 @@ router.post("/superadmins", async (req,res) => {
     const subscriptionStartAt=payment.verifiedAt||new Date();
     const subscriptionEndAt=addBillingPeriod(subscriptionStartAt,billingCycle,1);
     createdProfile=await CompanyProfile.create({
+      eInvoiceEnabled:req.body.eInvoiceEnabled===true,
       tenantKey,companyName,tradeName,companyType,gstin,pan,
       aadhaarHash:aadhaar.length===12?hashAadhaar(aadhaar):"",
       aadhaarMasked:aadhaar.length===12?maskAadhaar(aadhaar):"",

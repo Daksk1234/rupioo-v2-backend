@@ -6,6 +6,7 @@ import { requireAuth } from "../middleware/auth.js";
 import { ok, fail } from "../utils/http.js";
 import { readRows, resolveColumns, valueFor, cleanText } from "../utils/bulkSpreadsheet.js";
 import { financialModels, reversePostedTransaction } from "../services/accountingService.js";
+import { dmsAvailableStockMap } from "../services/dmsAvailableStockService.js";
 import { financialYearFromDate } from "../utils/financialYear.js";
 import { makeId } from "../utils/ids.js";
 import { calculateSalesInvoice, postSalesAccounting, normalizedEInvoice } from "./transactions.js";
@@ -313,13 +314,16 @@ async function buildSalesBulkPreview({ auth, fileBuffer, defaultWarehouseId = ""
     .select("_id name sku gstRate mrp basicUnit unit currentStock landedCost purchasePrice averagePurchasePrice salePrice")
     .lean();
   const productById = new Map(products.map((product) => [String(product._id), product]));
+  const years = [...new Set(normalized.groups.map(group => financialYearFromDate(group.date)).filter(Boolean))];
+  const stockByFy = new Map(await Promise.all(years.map(async financialYear => [financialYear, await dmsAvailableStockMap({tenantKey: auth.tenantKey, financialYear})])));
+  const singleYearStock = years.length === 1 ? stockByFy.get(years[0]) : null;
   const productOptions = products
     .map((product) => ({
       id: String(product._id),
       name: upper(product.name),
       sku: upper(product.sku || ""),
       gstRate: Number(product.gstRate || 0),
-      stock: Number(product.currentStock || 0),
+      stock: singleYearStock?.get(String(product._id)) ?? null,
       salePrice: Number(product.salePrice || 0),
       landedCost: Number(product.landedCost || product.averagePurchasePrice || product.purchasePrice || 0),
     }))
@@ -470,7 +474,7 @@ async function buildSalesBulkPreview({ auth, fileBuffer, defaultWarehouseId = ""
         matchedProduct: upper(product.name),
         sku: upper(product.sku || ""),
         gstRate,
-        availableStock: Number(product.currentStock || 0),
+        availableStock: stockByFy.get(fy)?.get(String(product._id)) ?? null,
         matched: true,
         matchSource: "MANUAL_SELECTION",
       });
@@ -481,6 +485,7 @@ async function buildSalesBulkPreview({ auth, fileBuffer, defaultWarehouseId = ""
       try {
         calc = await calculateSalesInvoice({
           auth,
+          previewStockMap: stockByFy.get(fy),
           body: {
             importSource: "BULK_XLS_MANUAL_MAP",
             date: group.date,

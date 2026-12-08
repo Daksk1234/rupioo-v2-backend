@@ -803,7 +803,7 @@ async function priceRowsFor(ctx, products, financialYear = "") {
     getMaxActiveGradeDiscount(ctx.tenantKey),
     historicalAverageRates({ tenantKey: ctx.tenantKey, financialYear: fy, productIds })
       .catch(() => ({ sales: new Map(), purchases: new Map() })),
-    dmsAvailableStockMap({ tenantKey: ctx.tenantKey, financialYear: fy }),
+    dmsAvailableStockMap({ tenantKey: ctx.tenantKey, financialYear: fy, productIds }),
   ]);
 
   return products.map((p) => {

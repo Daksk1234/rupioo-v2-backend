@@ -107,10 +107,10 @@ test('Performa invoice uses one clear document title without an empty e-invoice 
   } finally {await parser.destroy();}
 });
 
-for(const [companySalesValue,visible] of [[undefined,false],[0,false],[49999999,false],[50000000,false],[50000000.01,true],[90000000,true]]){
-  test(`GST e-invoice print details use company sales ${companySalesValue}, regardless of customer turnover`,async(t)=>{
+for(const [companySalesValue,visible] of [[0,false],[90000000,false],[0,true],[90000000,true]]){
+  test(`GST e-invoice print details use company option ${visible}, regardless of company sales ${companySalesValue}`,async(t)=>{
     const qr=t.mock.method(QRCode,'toBuffer');
-    const buffer=await buildMasterSalesInvoicePdf({invoice:{...invoice,gstinSnapshot:'18ABCDE1234F1Z5',eInvoice:{irn:'TEST-IRN',signedQrPayload:'TEST-SIGNED-QR'}},companySalesValue,customer:{annualTurnover:visible?0:90000000},company:{gstin:'18AAAAA0000A1Z1'}});
+    const buffer=await buildMasterSalesInvoicePdf({invoice:{...invoice,gstinSnapshot:'18ABCDE1234F1Z5',eInvoice:{irn:'TEST-IRN',signedQrPayload:'TEST-SIGNED-QR'}},companySalesValue,customer:{annualTurnover:visible?0:90000000},company:{gstin:'18AAAAA0000A1Z1',eInvoiceEnabled:visible}});
     const parser=new PDFParse({data:buffer});
     try{
       const {text}=await parser.getText();

@@ -1,3 +1,4 @@
+import { dmsAvailableStockMap, ownPostedDirectQuantities } from "../services/dmsAvailableStockService.js";
 import { invoiceQueueFilter } from "../services/orderInvoiceVisibility.js";
 import { requireBookDate } from "../utils/bookDate.js";
 import {loadFinancialPartyUsers,partyUserFilter} from "../services/financialPartyMaster.js";
@@ -1695,6 +1696,7 @@ export async function calculateSalesInvoice({
   body,
   existingInvoice = null,
   orderQuote = false,
+  previewStockMap = null,
 }) {
   if(body.cashDiscountVerificationId)throw Object.assign(new Error("Invoice discount payment verification has been removed"),{statusCode:410});
   const tenantKey = auth.tenantKey,
@@ -1841,12 +1843,12 @@ export async function calculateSalesInvoice({
       e?.message || e,
     );
   }
-  const oldQty = new Map();
-  for (const item of existingInvoice?.items || [])
-    oldQty.set(
-      String(item.productId),
-      Number(oldQty.get(String(item.productId)) || 0) + Number(item.qty || 0),
-    );
+  const oldQty = ownPostedDirectQuantities(existingInvoice);
+  const enforceStock = !isProforma && !orderBillingId && !orderQuote &&
+    !(body.allowNegativeStock === true || isQuickEntryImport);
+  const closingByProduct = enforceStock
+    ? (previewStockMap ?? await dmsAvailableStockMap({ tenantKey, financialYear, productIds: ids })) : new Map();
+  const requestedQtyByProduct = new Map();
 
   const items = [];
   let lineSubtotal = 0,
@@ -1859,24 +1861,27 @@ export async function calculateSalesInvoice({
         statusCode: 400,
       });
     const qty = Number(row.qty || 0);
-    if (qty <= 0)
+    if (!Number.isFinite(qty) || qty <= 0)
       throw Object.assign(new Error(`Invalid quantity for ${p.name}`), {
         statusCode: 400,
       });
-    const available =
-      Number(p.currentStock || 0) + Number(oldQty.get(String(p._id)) || 0);
-    if (
-      available < qty &&
-      !isProforma &&
-      !orderBillingId && !orderQuote &&
-      !(body.allowNegativeStock === true || isQuickEntryImport)
-    )
+    const productId = String(p._id);
+    const available = Number(closingByProduct.get(productId) ?? 0) + Number(oldQty.get(productId) || 0);
+    const cumulativeQty = Number(requestedQtyByProduct.get(productId) || 0) + qty;
+    requestedQtyByProduct.set(productId, cumulativeQty);
+    if (enforceStock && (!closingByProduct.has(productId) || cumulativeQty > available + 0.000001))
       throw Object.assign(
         new Error(
           `${p.name}: only ${available} ${p.basicUnit || p.unit || "PCS"} available`,
         ),
         { statusCode: 409 },
       );
+    if (enforceStock) {
+      const physicalAvailable = Number(p.currentStock || 0) - Math.max(0, Number(p.reservedStock || 0)) + Number(oldQty.get(productId) || 0);
+      if (cumulativeQty > physicalAvailable + 0.000001) {
+        throw Object.assign(new Error(`${p.name}: Closing Stock allows ${available}, but the stored unreserved warehouse balance allows ${physicalAvailable}. Reconcile stock or release an existing reservation before posting.`), {statusCode:409});
+      }
+    }
     const hsn=hsnRates.get(p.hsnCode);
     const gstRate = hsn?.rateHistory?.length ? hsnRateOnDate(hsn,date).gstRate : Number(row.gstRate ?? p.gstRate ?? 0);
     const savedGradeItem = (existingInvoice?.items || sourceOrderForWarehouse?.items || []).find(item => String(item.productId) === String(p._id));
@@ -4091,6 +4096,7 @@ router.post(
     const from = String(invoice.workflowStatus || "POSTED").toUpperCase(),
       to = String(req.body.toStatus || "").toUpperCase();
     if (!to) return fail(res, "toStatus is required", 400);
+    if(to === "DELIVERED" && ["CANCELLED","REJECTED"].includes(from)) return fail(res,"Cancelled invoices cannot be dispatched",409);
     // All order-linked deliveries/cancellations must follow the Delivery Boy + Order Desk workflow.
     // Direct invoices continue to use this endpoint.
     if (invoice.sourceOrderId && ["DELIVERED", "HANDED_TO_TRANSPORTER", "CANCELLED"].includes(to)) {
@@ -4130,8 +4136,7 @@ router.post(
         cnNumber ||
         req.body.cnDate ||
         (cnQtyRaw !== undefined && String(cnQtyRaw).trim() !== "") ||
-        cnImage ||
-        existingCnImageFileId
+        cnImage
       );
       const biltyNo = cleanText(req.body.biltyNo || "");
       if (!Number.isFinite(noOfPackages) || noOfPackages < 0)
@@ -4146,7 +4151,7 @@ router.post(
       }
       if (nonLocal && !biltyNo)
         return fail(res, "Bilty/LR Number is mandatory for a non-local customer", 400);
-      if (nonLocal && !bilty)
+      if (nonLocal && !bilty && !invoice.delivery?.proofFiles?.some(f=>f.kind === "BILTY_COPY"))
         return fail(
           res,
           "Bilty/LR copy is mandatory for a non-local customer",
@@ -4154,14 +4159,15 @@ router.post(
         );
 
       const uploaded = bilty ? [{ kind: "BILTY_COPY", file: bilty }] : [];
-      let stored = [];
+      let stored = (invoice.delivery?.proofFiles || []).map(f=>f.toObject?.() || f);
       if (uploaded.length) {
         try {
-          stored = await storeDeliveryFiles({
+          const newFiles = await storeDeliveryFiles({
             tenantKey: req.auth.tenantKey,
             invoiceNo: invoice.invoiceNo,
             files: uploaded,
           });
+          stored = [...stored.filter(f=>f.kind !== "BILTY_COPY"), ...newFiles];
         } catch (error) {
           return fail(
             res,
@@ -4206,22 +4212,25 @@ router.post(
         };
       }
 
+      const editingDispatch = from === "DELIVERED";
       invoice.delivery = {
+        ...(invoice.delivery?.toObject?.() || {}),
         deliveredAt: req.body.deliveredAt
           ? new Date(req.body.deliveredAt)
           : new Date(),
         transporterName,
         noOfPackages,
-        cnNumber,
-        vehicleNo: cleanText(req.body.vehicleNo),
+        cnNumber: req.body.cnNumber === undefined ? invoice.delivery?.cnNumber : cnNumber,
+        vehicleNo: req.body.vehicleNo === undefined ? invoice.delivery?.vehicleNo : cleanText(req.body.vehicleNo),
         biltyNo,
         remarks: cleanText(req.body.deliveryRemarks),
         proofFiles: stored,
-        emailStatus: "PENDING",
+        emailStatus: editingDispatch ? invoice.delivery?.emailStatus : "PENDING",
       };
       invoice.workflowStatus = to;
       invoice.warehouseProcessedBy = req.auth.sub;
       await invoice.save();
+      if(editingDispatch) return ok(res,salesInvoiceForAuth(invoice,req.auth),"Dispatch details updated");
       try {
         const result = await emailDeliveredInvoice({
           tenantKey: req.auth.tenantKey,
@@ -4836,6 +4845,7 @@ router.post("/purchase-invoices", async (req, res) => {
       cleanText(req.body.supplierName) ||
       "Supplier";
     const invoice = await PurchaseInvoice.create({
+      ...(req.body.eInvoice ? {eInvoice:normalizedEInvoice(req.body)} : {}),
       tenantKey: calc.tenantKey,
       financialYear: calc.financialYear,
       invoiceNo,
@@ -4954,6 +4964,7 @@ router.put("/purchase-invoices/:id", async (req, res) => {
     existing.gstType=calc.gstType;existing.regionType=calc.regionType;existing.companyGstinSnapshot=calc.companyGstinSnapshot;
     existing.companyStateCode=calc.companyStateCode;existing.supplierStateCode=calc.supplierStateCode;
     existing.cgstTotal=calc.cgstTotal;existing.sgstTotal=calc.sgstTotal;existing.igstTotal=calc.igstTotal;
+    if(req.body.eInvoice) existing.eInvoice=normalizedEInvoice(req.body,existing.eInvoice||{});
     existing.purchaseType = upper(req.body.purchaseType || "GST");
     existing.items = calc.items;
     existing.adjustments = calc.adjustments;

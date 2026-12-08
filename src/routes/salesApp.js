@@ -1,4 +1,4 @@
-import { calculateSalesInvoice } from "./transactions.js";
+import { calculateSalesInvoice, normalizedEInvoice } from "./transactions.js";
 import { chooseOrderNumber, orderNumberSeries } from "../services/salesOrderNumberService.js";
 import {PriceDiscountRule} from "../models/index.js";
 import {mobileCompanyTargets} from '../services/companyTargetService.js';
@@ -227,7 +227,7 @@ async function priceRowsForSalesCustomer({ tenantKey, customer, products, financ
   const [maxDiscount, history, stockByProduct] = await Promise.all([
     getMaxActiveGradeDiscount(tenantKey),
     historicalAverageRates({ tenantKey, financialYear: fy, productIds }).catch(() => ({ sales: new Map(), purchases: new Map() })),
-    dmsAvailableStockMap({ tenantKey, financialYear: fy }),
+    dmsAvailableStockMap({ tenantKey, financialYear: fy, productIds }),
   ]);
   return products.map((p) => {
     const id = String(p._id);
@@ -364,6 +364,7 @@ async function productSuggestions({ tenantKey, financialYear, customerGlobalId, 
   const ids = [...stat.keys()];
   const products = ids.length ? await Product.find({ tenantKey, _id: { $in: ids.filter(objectIdText) }, status: "ACTIVE" }).lean() : [];
   const pm = new Map(products.map((p) => [String(p._id), p]));
+  const stock = ids.length ? await dmsAvailableStockMap({tenantKey, financialYear, productIds: ids}) : new Map();
   const now = new Date();
   return [...stat.values()].map((row) => {
     row.dates.sort((a, b) => b - a);
@@ -383,7 +384,8 @@ async function productSuggestions({ tenantKey, financialYear, customerGlobalId, 
       unit: p.basicUnit || p.unit || "PCS",
       packingUnit: p.packingUnit || "",
       qtyInBag: num(p.qtyInBag || 1),
-      currentStock: num(p.currentStock),
+      currentStock: stock.get(row.productId) ?? 0,
+      availableStock: stock.get(row.productId) ?? 0,
       listRate: num(p.salePrice || row.rate),
       suggestedQty: averageQty,
       lastQty: row.quantities[0] || averageQty,
@@ -1483,6 +1485,7 @@ async function saveWebsiteOrder(req,res) {
     const orderNo=await chooseOrderNumber({tenantKey,financialYear,SalesOrder,manual:existing||req.body.manualOrderNo?req.body.orderNo:"",excludeId:id});
     const workflowStatus=creditHold?"CREDIT_HOLD":"ORDER_PLACED";
     const payload={tenantKey,financialYear,orderNo,date:calc.date,customerGlobalId:customer.globalCustomerId,customerNameSnapshot:customerName(customer),salespersonId:clean(customer.salespersonId||req.auth.sub),orderChannel:"DMS_WEB",source:"WEB",customerOtpRequired:false,warehouseId:calc.warehouseId,warehouseNameSnapshot:calc.warehouse?.title||"",items:calc.items.map(i=>({...i,rate:i.basicRate,basicRate:i.basicRate,saleRate:i.rate,listRate:i.basicRate,discountPct:0,variableDiscountShare:i.priceListDiscountShare||0})),subtotal:calc.lineSubtotal,discountTotal:calc.billDiscount,variableDiscountTotal:calc.variableDiscountTotal,appliedVariableDiscounts:calc.appliedVariableDiscounts,taxableTotal:calc.taxableTotal,taxTotal:calc.taxTotal,grandTotal:calc.grandTotal,roundOff:calc.roundOff,chargeOptions:calc.chargeOptions,adjustments:calc.adjustments,otherCharges:Number(req.body.otherCharges||0),gstType:calc.gstType,transportAssignment:calc.transportAssignment,arn:clean(req.body.arn),noOfPackages:Number(req.body.noOfPackages||0),deliveryBoy:clean(req.body.deliveryBoy),remarks:clean(req.body.remarks),status:creditHold?"CREDIT_HOLD":"SUBMITTED",workflowStatus,nextAction:creditHold?"Credit approval required":"Send to warehouse",lastWorkflowAt:new Date(),creditControl:{creditLimit,receivableBeforeOrder,pendingOrderExposure,availableBeforeOrder:creditLimit>0?money(Math.max(0,creditLimit-Math.max(0,receivableBeforeOrder)-pendingOrderExposure)):0,orderAmount:calc.grandTotal,projectedExposure,exceededBy,checkedAt:new Date(),holdReason:creditHold?`Credit limit exceeded by ₹${exceededBy}`:""}};
+    if(req.body.eInvoice) payload.eInvoice=normalizedEInvoice(req.body,existing?.eInvoice||{});
     const order=existing?await SalesOrder.findOneAndUpdate({_id:id,tenantKey,financialYear,updatedAt:existing.updatedAt},{$set:payload},{new:true,runValidators:true}):await SalesOrder.create({...payload,createdBy:req.auth.sub,createdByNameSnapshot:req.auth.name||""});
     if(!order)return fail(res,"Order changed while editing; reopen and try again",409);
     const eventNo=makeId("EVT");

@@ -27,6 +27,14 @@ router.put("/form-layouts/:formId",async(req,res)=>{
   return ok(res,{layout});
 });
 
+// A tenant-scoped, read-only setting needed by sales/purchase users, even if
+// they do not have Company Settings management permissions.
+router.get("/invoice-settings",async(req,res)=>{
+  const company=await CompanyProfile.findOne({tenantKey:req.auth.tenantKey}).select("eInvoiceEnabled").lean();
+  res.set("Cache-Control","no-store");
+  return ok(res,{eInvoiceEnabled:company?.eInvoiceEnabled !== false});
+});
+
 router.get("/purchase-entry-context",async(req,res)=>{
   const [company,warehouses]=await Promise.all([
     CompanyProfile.findOne({tenantKey:req.auth.tenantKey}).select("gstin state").lean(),

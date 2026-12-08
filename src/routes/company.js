@@ -71,7 +71,7 @@ router.post("/profile", async (req,res) => {
   if(!stakeholderRoles[companyType])return fail(res,"Select a valid company type",400);
   const stakeholders=(Array.isArray(req.body.stakeholders)?req.body.stakeholders:[]).filter(x=>clean(x?.name)).map(x=>normalizeStakeholder(x,companyType,financialYear));
   if(["PROPRIETORSHIP","PARTNERSHIP","LLP","PRIVATE_LIMITED","PUBLIC_LIMITED","OPC"].includes(companyType)&&!stakeholders.length)return fail(res,"Add at least one proprietor / partner / director",400);
-  const profile=await CompanyProfile.create({tenantKey:req.auth.tenantKey,companyName,tradeName:clean(req.body.tradeName),companyType,gstin:clean(req.body.gstin).toUpperCase(),pan:clean(req.body.pan).toUpperCase(),registeredAddress:clean(req.body.registeredAddress),financialYear,stakeholders,status:"ACTIVE",createdBy:req.auth.sub});
+  const profile=await CompanyProfile.create({eInvoiceEnabled:req.body.eInvoiceEnabled===true,tenantKey:req.auth.tenantKey,companyName,tradeName:clean(req.body.tradeName),companyType,gstin:clean(req.body.gstin).toUpperCase(),pan:clean(req.body.pan).toUpperCase(),registeredAddress:clean(req.body.registeredAddress),financialYear,stakeholders,status:"ACTIVE",createdBy:req.auth.sub});
   await createCompanyBaseLedgers(profile);
   for(const stakeholder of profile.stakeholders.filter(x=>x.active))await syncStakeholderLedgers({tenantKey:profile.tenantKey,companyType:profile.companyType,stakeholder,financialYear:profile.financialYear});
   return ok(res,profile,"Existing company profile initialized with legal/accounting structure",201);
@@ -117,6 +117,7 @@ router.put("/profile", async (req,res) => {
   for(const key of ["companyName","tradeName","registeredAddress","financialYear","status"]) {
     if(req.body[key] !== undefined) current[key] = typeof req.body[key] === "string" ? clean(req.body[key]) : req.body[key];
   }
+  if(typeof req.body.eInvoiceEnabled === "boolean") current.eInvoiceEnabled = req.body.eInvoiceEnabled;
   if(gstChanged||tenantMoveRequested){current.gstin=requestedGstin;current.markModified("gstin");}
   await current.save();
   const persisted=await CompanyProfile.findById(current._id).lean();

@@ -293,7 +293,9 @@ export async function buildStockAnalysisReport({
   subCategory = "",
   warehouseId = "",
   productId = "",
+  productIds: requestedProductIds,
 }) {
+  const requestedIds = requestedProductIds ? new Set(requestedProductIds.map(String)) : null;
   const selectedFy = normalizeFinancialYear(financialYear);
   const type = U(reportType || "ALL_IN_ONE");
   const [profile, products, warehouses] = await Promise.all([
@@ -315,6 +317,7 @@ export async function buildStockAnalysisReport({
   const subCategories = [...new Set(allProducts.map((p) => T(p.subCategory)).filter(Boolean))].sort((a, b) => a.localeCompare(b));
 
   const filteredProducts = allProducts.filter((product) => {
+    if (requestedIds && !requestedIds.has(id(product._id))) return false;
     if (category && T(product.category) !== T(category)) return false;
     if (subCategory && T(product.subCategory) !== T(subCategory)) return false;
     if (warehouseId && id(product.warehouseId) !== id(warehouseId)) return false;
@@ -392,6 +395,10 @@ export async function buildStockAnalysisReport({
       hsn: T(product.hsnCode),
       minStockAlert: R(product.minStockAlert),
       productCreatedAt: product.createdAt || null,
+      masterOpeningQty: masterOpeningQty(product),
+      selectedFyExplicitOpeningQty: exactOpeningQty(product, selectedFy),
+      cachedCurrentStock: R(product.currentStock),
+      cachedReservedStock: R(product.reservedStock),
       baseFinancialYear: opening.baseFy || "",
       firstTransactionFinancialYear: opening.firstTx || "",
 

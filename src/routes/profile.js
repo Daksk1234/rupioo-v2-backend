@@ -224,6 +224,11 @@ router.put("/", async (req, res) => {
     if (req.body[key] !== undefined) company[key] = clean(req.body[key]);
   }
 
+  if (req.body.eInvoiceEnabled !== undefined) {
+    if (typeof req.body.eInvoiceEnabled !== "boolean") return fail(res, "E-Invoice Applicable must be YES or NO", 400);
+    company.eInvoiceEnabled = req.body.eInvoiceEnabled;
+  }
+
   if (req.body.chequeBounceCharge !== undefined) {
     const charge = Number(req.body.chequeBounceCharge);
     if (!Number.isFinite(charge) || charge < 0 || charge > 100000 || Math.abs(Math.round(charge*100)-charge*100)>1e-7)

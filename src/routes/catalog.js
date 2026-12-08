@@ -17,6 +17,8 @@ import { requireAuth } from "../middleware/auth.js";
 import { ok, fail, pageMeta } from "../utils/http.js";
 import { readRows, resolveColumns, valueFor, cleanText } from "../utils/bulkSpreadsheet.js";
 import { financialModels } from "../services/accountingService.js";
+import { dmsStockSnapshot } from "../services/dmsAvailableStockService.js";
+import { resolveFinancialYear } from "../utils/financialYear.js";
 import { isAdminAuth } from "../utils/adminAccess.js";
 import {
   actualProfitPct,
@@ -243,6 +245,26 @@ router.put("/price-discount-rules/:id",async(req,res)=>{
 /* discount builds the MRP; a customer's own grade reverses that loading.      */
 /* -------------------------------------------------------------------------- */
 router.use('/old-dms-price-list',priceListBulkRoutes);
+router.get("/sales-stock", async (req, res) => {
+  try {
+    const tenantKey = req.auth.tenantKey;
+    const financialYear = await resolveFinancialYear({ tenantKey, requested: req.query.financialYear });
+    const snapshot = await dmsStockSnapshot({ tenantKey, financialYear });
+    // Only quantities required for sales entry; no costing or accounting data.
+    res.set("Cache-Control", "no-store");
+    return ok(res, { financialYear, rows: snapshot.rows.map(({productId, closingQty}) => ({productId, closingQty})) });
+  } catch (error) { return fail(res, error.message, error.statusCode || error.status || 500); }
+});
+router.get("/sales-stock/diagnostic", async (req, res) => {
+  if (!isAdminAuth(req.auth)) return fail(res, "Admin access required", 403);
+  try {
+    const tenantKey = req.auth.tenantKey;
+    const financialYear = await resolveFinancialYear({ tenantKey, requested: req.query.financialYear });
+    const productIds = req.query.productId ? [String(req.query.productId)] : undefined;
+    res.set("Cache-Control", "no-store");
+    return ok(res, await dmsStockSnapshot({ tenantKey, financialYear, productIds }));
+  } catch (error) { return fail(res, error.message, error.statusCode || error.status || 500); }
+});
 router.get("/old-dms-price-list/products", async (req, res) => {
   const page = Math.max(1, Number(req.query.page || 1));
   const limit = Math.min(200, Math.max(10, Number(req.query.limit || 50)));

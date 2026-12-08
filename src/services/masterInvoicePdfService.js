@@ -431,8 +431,8 @@ export async function buildMasterSalesInvoicePdf({ invoice = {}, company = {}, c
     try { qrBuffer = await QRCode.toBuffer(payload, { type: "png", width: 240, margin: 1, errorCorrectionLevel: "M" }); } catch { qrBuffer = null; }
   }
   const eInvoice = invoice.eInvoice && typeof invoice.eInvoice === "object" ? invoice.eInvoice : {};
-  // Automatic company-sales display threshold; customer turnover is unrelated.
-  const showEInvoice = n(companySalesValue) > 50000000;
+  // The company setting controls the same fields as the invoice form.
+  const showEInvoice = company.eInvoiceEnabled !== false && String(invoice.invoiceType || "").toUpperCase() !== "PERFORMA" && !/^(?:Performa|Proforma)\s+Invoice-/i.test(String(invoice.invoiceNo || ""));
   let eInvoiceQrBuffer = null;
   if (showEInvoice && text(eInvoice.signedQrPayload)) {
     try { eInvoiceQrBuffer = await QRCode.toBuffer(text(eInvoice.signedQrPayload), { type: "png", width: 180, margin: 1, errorCorrectionLevel: "M" }); } catch { eInvoiceQrBuffer = null; }

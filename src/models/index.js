@@ -698,6 +698,7 @@ const stakeholderSchema = new Schema({
 },{_id:false});
 
 const companyProfileSchema = new Schema({
+  eInvoiceEnabled: { type: Boolean, default: true },
   tenantKey: { type:String, required:true, unique:true, index:true },
   // Physical FY database prefix. This can intentionally remain on the original
   // tenant key after a legal GST/tenantKey change so Atlas Free/Flex migrations

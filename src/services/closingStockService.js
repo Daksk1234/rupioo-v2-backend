@@ -5,12 +5,11 @@
 //   Closing Stock = FY Opening Stock + FY Purchases - Stock In Order - FY Sales
 //
 // Inward         = every valid Purchase Invoice quantity in the selected FY, product-wise.
-// Outward        = every valid Sales Invoice quantity in the selected FY, product-wise.
-// Stock In Order = placed/active Sales Order quantity that has NOT yet been invoiced.
-// Once an order quantity is invoiced it leaves Stock In Order and is counted in Outward,
-// so the same quantity is never deducted twice.
+// Outward = direct sales and delivered orders (normally represented by invoices), plus posted challans.
+// Stock In Order = order quantity until confirmed delivery.
 
 import { Product, GenericRecord } from "../models/index.js";
+import { collectSalesStock } from "./pendingStockService.js";
 
 const LIMIT = 40000;
 const DAY = 86400000;
@@ -18,13 +17,6 @@ const N = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
 const R = (value) => Math.round((N(value) + Number.EPSILON) * 100) / 100;
 const T = (value) => String(value ?? "").trim();
 const U = (value) => T(value).toUpperCase();
-
-const FINAL_ORDER_STATUSES = new Set([
-  "CANCELLED",
-  "REJECTED",
-  "CLOSED",
-  "RETURNED_TO_WAREHOUSE",
-]);
 
 const fyStartDate = (financialYear) =>
   new Date(`${String(financialYear).slice(0, 4)}-04-01T00:00:00.000Z`);
@@ -145,21 +137,6 @@ function addCount(map, productId, field, amount = 1) {
   row[field] += N(amount);
 }
 
-function activeOrderAtCutoff(order) {
-  const status = U(order?.status);
-  const workflow = U(order?.workflowStatus);
-  if (["DRAFT", "CANCELLED", "REJECTED", "DELETED", "VOID"].includes(status)) return false;
-  if (FINAL_ORDER_STATUSES.has(workflow)) return false;
-  return true;
-}
-
-function netOrderItemQty(item) {
-  return Math.max(
-    0,
-    N(item?.qty) - N(item?.cancelledQty) - N(item?.returnedQty),
-  );
-}
-
 function purchaseLine(item = {}) {
   const qty = N(item?.qty);
   let value = N(item?.netTaxable ?? item?.taxable);
@@ -178,14 +155,6 @@ function salesLine(item = {}) {
   return { qty: R(qty), rate: R(rate), value: R(value) };
 }
 
-function orderLine(item = {}, qtyOverride = null) {
-  const fullQty = N(item?.qty);
-  const qty = qtyOverride == null ? fullQty : N(qtyOverride);
-  let rate = N(item?.rate);
-  if (!rate && fullQty) rate = N(item?.taxable) / fullQty;
-  return { qty: R(qty), rate: R(rate), value: R(qty * rate) };
-}
-
 export function closingStockFormula({
   fyOpening = 0,
   purchase = 0,
@@ -194,7 +163,7 @@ export function closingStockFormula({
 }) {
   // Closing Stock is a financial-year cumulative report. Opening is the FY opening,
   // Inward is every purchase in the FY up to the cutoff, Outward is every sale in
-  // the FY up to the cutoff, and Stock In Order contains only quantities not yet invoiced.
+  // the FY up to the cutoff, and Stock In Order contains all undelivered order quantities.
   const openingStock = R(N(fyOpening));
   const physicalStock = R(openingStock + N(purchase) - N(outward));
   const closingStock = R(physicalStock - N(stockInOrder));
@@ -265,10 +234,6 @@ export async function buildClosingStockRows({
     models.Challan ? read(models.Challan, { tenantKey, financialYear, date: { $gte: fyStart, $lt: periodEnd }, status: "POSTED" }) : Promise.resolve([]),
   ]);
 
-  // An order-linked tax invoice is Pending until actual delivery; never turn
-  // it into Outward just because the Order Desk generated an invoice.
-  const orderById = new Map(orders.map((x) => [T(x._id), x]));
-  const orderByNumber = new Map(orders.map((x) => [T(x.orderNo), x]));
   const movement = new Map();
 
   // INWARD STOCK: every valid Purchase Invoice quantity in the selected FY,
@@ -291,42 +256,9 @@ export async function buildClosingStockRows({
     }
   }
 
-  // OUTWARD STOCK: every valid Sales Invoice is a sale and therefore Outward for
-  // this stock report, regardless of warehouse/delivery workflow status. Keep both
-  // order-id and order-number links so Stock In Order can remove already-invoiced qty.
-  const invoicedByOrderProduct = new Map();
-  const addInvoicedLink = (orderKey, productId, qty) => {
-    const ok = T(orderKey);
-    const pid = T(productId);
-    if (!ok || !pid) return;
-    const key = `${ok}\u001f${pid}`;
-    invoicedByOrderProduct.set(key, N(invoicedByOrderProduct.get(key)) + N(qty));
-  };
-
-  for (const invoice of sales) {
-    if (U(invoice.invoiceType) === "PERFORMA" || ["PERFORMA", "CONVERTED", "CONVERTING"].includes(U(invoice.status))) continue;
-    const ts = new Date(invoice.date || 0);
-    if (Number.isNaN(ts.getTime()) || ts >= periodEnd) continue;
-    const isOrderInvoice = Boolean(T(invoice.sourceOrderId) || U(invoice.billingMode)==="ORDER");
-    const linkedOrder = isOrderInvoice ? (orderById.get(T(invoice.sourceOrderId)) || orderByNumber.get(T(invoice.orderNo))) : null;
-    // Delivery status is authoritative for order invoices. Direct invoices
-    // retain their established immediate Outward accounting.
-    if (isOrderInvoice && !linkedOrder) continue;
-    if (linkedOrder && !["DELIVERED", "CLOSED", "HANDED_TO_TRANSPORTER"].includes(U(linkedOrder.workflowStatus))) continue;
-    for (const item of invoice.items || []) {
-      const line = salesLine(item);
-      if (!line.qty) continue;
-      addQtyValue(
-        movement,
-        item.productId,
-        "outward",
-        "outwardValue",
-        line.qty,
-        line.value,
-      );
-      addInvoicedLink(invoice.sourceOrderId, item.productId, line.qty);
-      addInvoicedLink(invoice.orderNo, item.productId, line.qty);
-    }
+  const stock = collectSalesStock({orders, invoices: sales, productIds: products.map(p => T(p._id))});
+  for (const row of stock.outward) {
+    addQtyValue(movement,row._id,"outward","outwardValue",row.qty,row.value);
   }
 
   // Challan is counted once from its source document, not again from StockMovement.
@@ -339,34 +271,10 @@ export async function buildClosingStockRows({
     }
   }
 
-  // STOCK IN ORDER: placed/active Sales Order quantity not yet invoiced. Once a
-  // quantity becomes a Sales Invoice it is already in Outward above and must leave
-  // this bucket immediately, preventing double deduction.
-  for (const order of orders) {
-    if (!activeOrderAtCutoff(order)) continue;
-    const pendingProducts = new Set();
-    for (const item of order.items || []) {
-      const ordered = netOrderItemQty(item);
-      if (!ordered) continue;
-      const pid = T(item.productId);
-      const invoicedById = N(invoicedByOrderProduct.get(`${T(order._id)}\u001f${pid}`));
-      const invoicedByNo = N(invoicedByOrderProduct.get(`${T(order.orderNo)}\u001f${pid}`));
-      const invoiced = Math.max(invoicedById, invoicedByNo);
-      const pending = R(Math.max(0, ordered - invoiced));
-      if (pending <= 0) continue;
-
-      const line = orderLine(item, pending);
-      addQtyValue(
-        movement,
-        item.productId,
-        "stockInOrder",
-        "stockInOrderValue",
-        line.qty,
-        line.value,
-      );
-      pendingProducts.add(pid);
-    }
-    for (const productId of pendingProducts) addCount(movement, productId, "openOrders", 1);
+  // One pending calculation for both report implementations. Orders are
+  // included from creation, not from reservation, packing or invoicing.
+  for (const row of stock.pending) {
+    addQtyValue(movement, row._id, "stockInOrder", "stockInOrderValue", row.qty, row.value);
   }
 
   const warehouseMap = new Map(
@@ -438,7 +346,6 @@ export async function buildClosingStockRows({
       stockInOrderTotal,
 
       outwardQty: R(x.outward),
-      challanOutwardQty: R(x.challanOutward),
       outwardRate: R(outwardRate),
       outwardTotal,
 
@@ -458,7 +365,6 @@ export async function buildClosingStockRows({
     stockInOrderQty: sum("stockInOrderQty"),
     stockInOrderTotal: sum("stockInOrderTotal"),
     outwardQty: sum("outwardQty"),
-    challanOutwardQty: sum("challanOutwardQty"),
     outwardTotal: sum("outwardTotal"),
     closingQty: sum("closingQty"),
     closingTotal: sum("closingTotal"),
@@ -469,6 +375,6 @@ export async function buildClosingStockRows({
     summary,
     reportStyle: "OLD_DMS_CLOSING_STOCK",
     source: "V2 FY opening, purchases, sales, posted stock challans and undelivered orders",
-    note: "Closing = FY opening + purchases - pending orders - outward. Outward includes direct sales, delivered order invoices and posted stock challans. Proforma invoices do not affect stock. Challan outward quantity is separately identified; its reference value is not sales turnover.",
+    note: "Closing = FY opening + purchases - pending orders - outward. Outward includes direct sales, delivered orders and posted stock challans. Proforma invoices do not affect stock.",
   };
 }

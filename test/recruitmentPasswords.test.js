@@ -1,0 +1,3 @@
+import {test} from 'node:test';import assert from 'node:assert/strict';import {hashPassword,verifyPassword,validPassword} from '../src/services/recruitmentPasswords.js';
+test('password bounds',()=>{assert(!validPassword('1234567'));assert(validPassword('12345678'));assert(!validPassword('x'.repeat(129)));assert(!validPassword(null));});
+test('salted hashes and verification',async()=>{const a=await hashPassword('Example password'),b=await hashPassword('Example password');assert.notEqual(a,b);assert(await verifyPassword('Example password',a));assert(!(await verifyPassword('Wrong password',a)));assert(!(await verifyPassword('Example password','bad hash')));});

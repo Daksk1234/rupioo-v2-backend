@@ -3,6 +3,7 @@ import {targetMonths,targetRound} from './targetPlanning.js';
 export function reportMonths(financialYear,period='YEARLY',periodKey=''){
   const months=targetMonths(financialYear).map(row=>row.month);
   if(period==='YEARLY')return months;
+  if(period==='CUSTOM'){const requested=String(periodKey||'').split(',').filter(Boolean);if(!requested.length||requested.some(month=>!months.includes(month)))throw new Error('Choose valid months in this financial year');const keys=new Set(requested);return months.filter(month=>keys.has(month));}
   if(period==='MONTHLY'&&months.includes(periodKey))return [periodKey];
   const size=period==='QUARTERLY'?3:period==='HALF_YEARLY'?6:0,index=Number(periodKey)-1;
   if(size&&Number.isInteger(index)&&index>=0&&index<12/size)return months.slice(index*size,(index+1)*size);

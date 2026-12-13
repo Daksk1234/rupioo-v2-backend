@@ -39,6 +39,7 @@ const MailQueueSchema = new mongoose.Schema(
     subject: { type: String, required: true },
     text: { type: String, default: "" },
     html: { type: String, default: "" },
+    recruitmentContentCipher: { type: String, select: false },
     attachments: { type: [AttachmentSchema], default: [] },
     metadata: { type: mongoose.Schema.Types.Mixed, default: {} },
 

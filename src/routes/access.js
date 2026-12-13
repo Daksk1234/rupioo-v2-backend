@@ -1851,7 +1851,7 @@ async function createAccessUser(req,res) {
     try { base.collectorPincodes = await validateCollectorPincodes(req.body.pincodes);base.collectorCustomerIds=[]; }
     catch (e) { return fail(res, e.message, e.statusCode || 400); }
   }
-  const user=await User.create(base);
+  const user=await User.create(req.recruitmentUserId ? {...base,_id:req.recruitmentUserId} : base);
   try{
     await syncPrimaryUserAccounting(user);
     if(!ledgerOnly)await replaceSalesRolePincodes({tenantKey,user,roleDoc,pincodes:req.body.pincodes,actorId:req.auth.sub});
@@ -1865,6 +1865,11 @@ async function createAccessUser(req,res) {
   return ok(res,publicUser(user),ledgerOnly?"Ledger account created":"Person / User created",201);
 }
 router.post("/users",createAccessUser);
+// Trusted internal adapter: the recruitment router alone supplies the reserved ID.
+export async function convertRecruitmentUser(req,body,recruitmentUserId){
+  if(req.auth?.role!=="SUPERADMIN") throw new Error("Superadmin required");
+  return invokeUserHandler(createAccessUser,{...req,recruitmentUserId},body);
+}
 
 async function updateAccessUser(req,res) {
   if(!canManageAccess(req)) return fail(res,"Access administration permission required",403);

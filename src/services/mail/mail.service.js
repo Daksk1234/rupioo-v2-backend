@@ -23,13 +23,14 @@ const markSuccess = async (connection) => {
   await connection.save();
 };
 
-const markError = async (connection, error) => {
-  const message = cleanError(error);
+const markError = async (connection, error, sensitive = false) => {
+  const original = cleanError(error);
+  const message = sensitive ? "Invitation delivery failed. Check company mailbox configuration." : original;
   connection.lastHealthAt = new Date();
   connection.lastErrorAt = new Date();
   connection.lastError = message;
   const statusCode = Number(error?.response?.status || error?.code || 0);
-  if ([400, 401, 403].includes(statusCode) || /invalid_grant|revoked|authorization|token/i.test(message)) {
+  if ([400, 401, 403].includes(statusCode) || /invalid_grant|revoked|authorization|token/i.test(original)) {
     connection.status = "error";
   }
   await connection.save();
@@ -39,7 +40,7 @@ const markError = async (connection, error) => {
 export const getMailConnection = async (database) =>
   MailConnection.findOne({ database: String(database || "").trim() });
 
-export const sendCompanyMail = async ({ database, ...message }) => {
+export const sendCompanyMail = async ({ database, sensitive = false, ...message }) => {
   const connection = await getMailConnection(database);
   if (!connection || connection.status !== "connected") {
     const error = new Error("Company email is not connected");
@@ -61,7 +62,7 @@ export const sendCompanyMail = async ({ database, ...message }) => {
     await markSuccess(connection);
     return { ...result, provider: connection.provider };
   } catch (error) {
-    await markError(connection, error);
+    await markError(connection, error, sensitive);
     throw error;
   }
 };

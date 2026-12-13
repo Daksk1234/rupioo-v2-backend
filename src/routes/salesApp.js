@@ -17,7 +17,7 @@ import { isAdminAuth } from "../utils/adminAccess.js";
 import { getDocumentTemplate } from "../config/documentForms.js";
 import { extractDocument, enrichExtractedValues } from "../services/documentAiService.js";
 import { readFile, saveUploadedFile } from "../services/storageService.js";
-import { configuredFinancialYear, financialYearFromDate } from "../utils/financialYear.js";
+import { configuredFinancialYear, financialYearFromDate, normalizeFinancialYear } from "../utils/financialYear.js";
 import orderFlowRoutes from "./orderFlow.js";
 import { enrichSalesInvoicesWithCreditState } from "../services/creditNoteRulesService.js";
 import {
@@ -1461,7 +1461,11 @@ router.get("/orders/next-number", async (req,res) => {
 async function saveWebsiteOrder(req,res) {
   try {
     if (!isAdminAuth(req.auth)) return fail(res,"Administrator access required",403);
-    const tenantKey=req.auth.tenantKey, financialYear=req.params.id?(req.query.financialYear||fyOf(req)):fyOf(req);
+    const tenantKey=req.auth.tenantKey;
+    const financialYear=normalizeFinancialYear(req.params.id?(req.query.financialYear||fyOf(req)):fyOf(req)) || await configuredFinancialYear(tenantKey);
+    // Website orders and stock reports must use the exact same FY database key.
+    // Never persist an order into an FY different from its actual order date.
+    if (req.body.date && financialYearFromDate(req.body.date)!==financialYear) return fail(res,"Order date does not match its financial year",400);
     const models=financialModels(tenantKey,financialYear), {SalesOrder,OrderEvent,OrderNotification}=models;
     const id=req.params.id;
     let existing=null;
@@ -1475,6 +1479,7 @@ async function saveWebsiteOrder(req,res) {
     const raw=req.body.items||[];
     if(!raw.length||new Set(raw.map(i=>String(i.productId))).size!==raw.length)return fail(res,"Add at least one product; combine duplicate product rows",400);
     const calc=await calculateSalesInvoice({auth:req.auth,body:{...req.body,invoiceType:"INVOICE",sourceOrderId:"",creditOverrideApproved:false},orderQuote:true});
+    if (calc.financialYear !== financialYear) return fail(res,"Order calculation financial year does not match the saved order financial year",400);
     const customer=calc.customer;
     const [ledger, exposure]=await Promise.all([
       buildCustomerReceivableLedger({tenantKey,financialYear,customer}),
@@ -1484,7 +1489,7 @@ async function saveWebsiteOrder(req,res) {
     const projectedExposure=money(Math.max(0,receivableBeforeOrder)+pendingOrderExposure+calc.grandTotal),exceededBy=creditLimit>0?money(Math.max(0,projectedExposure-creditLimit)):0,creditHold=exceededBy>0;
     const orderNo=await chooseOrderNumber({tenantKey,financialYear,SalesOrder,manual:existing||req.body.manualOrderNo?req.body.orderNo:"",excludeId:id});
     const workflowStatus=creditHold?"CREDIT_HOLD":"ORDER_PLACED";
-    const payload={tenantKey,financialYear,orderNo,date:calc.date,customerGlobalId:customer.globalCustomerId,customerNameSnapshot:customerName(customer),salespersonId:clean(customer.salespersonId||req.auth.sub),orderChannel:"DMS_WEB",source:"WEB",customerOtpRequired:false,warehouseId:calc.warehouseId,warehouseNameSnapshot:calc.warehouse?.title||"",items:calc.items.map(i=>({...i,rate:i.basicRate,basicRate:i.basicRate,saleRate:i.rate,listRate:i.basicRate,discountPct:0,variableDiscountShare:i.priceListDiscountShare||0})),subtotal:calc.lineSubtotal,discountTotal:calc.billDiscount,variableDiscountTotal:calc.variableDiscountTotal,appliedVariableDiscounts:calc.appliedVariableDiscounts,taxableTotal:calc.taxableTotal,taxTotal:calc.taxTotal,grandTotal:calc.grandTotal,roundOff:calc.roundOff,chargeOptions:calc.chargeOptions,adjustments:calc.adjustments,otherCharges:Number(req.body.otherCharges||0),gstType:calc.gstType,transportAssignment:calc.transportAssignment,arn:clean(req.body.arn),noOfPackages:Number(req.body.noOfPackages||0),deliveryBoy:clean(req.body.deliveryBoy),remarks:clean(req.body.remarks),status:creditHold?"CREDIT_HOLD":"SUBMITTED",workflowStatus,nextAction:creditHold?"Credit approval required":"Send to warehouse",lastWorkflowAt:new Date(),creditControl:{creditLimit,receivableBeforeOrder,pendingOrderExposure,availableBeforeOrder:creditLimit>0?money(Math.max(0,creditLimit-Math.max(0,receivableBeforeOrder)-pendingOrderExposure)):0,orderAmount:calc.grandTotal,projectedExposure,exceededBy,checkedAt:new Date(),holdReason:creditHold?`Credit limit exceeded by ₹${exceededBy}`:""}};
+    const payload={tenantKey,financialYear,orderNo,date:calc.date,customerGlobalId:customer.globalCustomerId,customerNameSnapshot:customerName(customer),salespersonId:clean(customer.salespersonId||req.auth.sub),orderChannel:"DMS_WEB",source:"WEB",customerOtpRequired:false,warehouseId:calc.warehouseId,warehouseNameSnapshot:calc.warehouse?.title||"",items:calc.items.map(i=>({...i,productId:String(i.productId),qty:Number(i.qty),rate:i.basicRate,basicRate:i.basicRate,saleRate:i.rate,listRate:i.basicRate,discountPct:0,variableDiscountShare:i.priceListDiscountShare||0})),subtotal:calc.lineSubtotal,discountTotal:calc.billDiscount,variableDiscountTotal:calc.variableDiscountTotal,appliedVariableDiscounts:calc.appliedVariableDiscounts,taxableTotal:calc.taxableTotal,taxTotal:calc.taxTotal,grandTotal:calc.grandTotal,roundOff:calc.roundOff,chargeOptions:calc.chargeOptions,adjustments:calc.adjustments,otherCharges:Number(req.body.otherCharges||0),gstType:calc.gstType,transportAssignment:calc.transportAssignment,arn:clean(req.body.arn),noOfPackages:Number(req.body.noOfPackages||0),deliveryBoy:clean(req.body.deliveryBoy),remarks:clean(req.body.remarks),status:creditHold?"CREDIT_HOLD":"SUBMITTED",workflowStatus,nextAction:creditHold?"Credit approval required":"Send to warehouse",lastWorkflowAt:new Date(),creditControl:{creditLimit,receivableBeforeOrder,pendingOrderExposure,availableBeforeOrder:creditLimit>0?money(Math.max(0,creditLimit-Math.max(0,receivableBeforeOrder)-pendingOrderExposure)):0,orderAmount:calc.grandTotal,projectedExposure,exceededBy,checkedAt:new Date(),holdReason:creditHold?`Credit limit exceeded by ₹${exceededBy}`:""}};
     if(req.body.eInvoice) payload.eInvoice=normalizedEInvoice(req.body,existing?.eInvoice||{});
     const order=existing?await SalesOrder.findOneAndUpdate({_id:id,tenantKey,financialYear,updatedAt:existing.updatedAt},{$set:payload},{new:true,runValidators:true}):await SalesOrder.create({...payload,createdBy:req.auth.sub,createdByNameSnapshot:req.auth.name||""});
     if(!order)return fail(res,"Order changed while editing; reopen and try again",409);

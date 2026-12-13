@@ -4,6 +4,8 @@ import crypto from "crypto";
 import { MailQueue } from "../../models/mailQueue.model.js";
 import { encryptBuffer, decryptBuffer } from "./crypto.js";
 import { sendCompanyMail } from "./mail.service.js";
+import { RecruitmentPortal } from "../../models/recruitmentPortal.js";
+import { openQueueContent, invitationStillValid } from "../recruitmentInvitationMail.js";
 
 const queueRoot = () =>
   path.resolve(process.env.MAIL_QUEUE_STORAGE_DIR || "storage/mail-queue");
@@ -15,7 +17,7 @@ const normalizeList = (value) => {
   return list.map((x) => String(x).trim()).filter(Boolean).slice(0, 50);
 };
 
-const saveAttachment = async (database, file) => {
+export const saveAttachment = async (database, file) => {
   const buffer = file.buffer || (file.path ? await fs.readFile(file.path) : Buffer.alloc(0));
   const encrypted = encryptBuffer(buffer);
   const folder = path.join(queueRoot(), safe(database));
@@ -41,7 +43,7 @@ const loadAttachments = async (items = []) =>
     })),
   );
 
-const cleanupAttachments = async (items = []) => {
+export const cleanupAttachments = async (items = []) => {
   await Promise.all(
     items.map((a) => fs.unlink(a.encryptedPath).catch(() => {})),
   );
@@ -103,15 +105,31 @@ export const processMailQueueItem = async (queueId) => {
   if (!row) return null;
 
   try {
+    let content = {text:row.text,html:row.html};
+    const invitation = row.metadata?.purpose === "RECRUITMENT_INVITATION" && row.metadata?.styledInvitation === true;
+    if (invitation) {
+      const a = await RecruitmentPortal.findOne({kind:"APPLICATION",tenantKey:row.database,key:row.metadata.applicantKey}).lean();
+      if (!invitationStillValid(a,row.metadata,row.to[0])) {
+        row.status = "cancelled"; row.lastError = "Applicant credentials or access changed. Create a new invitation.";
+        await row.save();
+        await MailQueue.updateOne({_id:row._id},{$unset:{recruitmentContentCipher:1}}).catch(()=>{});
+        await cleanupAttachments(row.attachments); return row;
+      }
+      if (row.metadata.containsPassword) {
+        const secretRow = await MailQueue.findById(row._id).select("+recruitmentContentCipher").lean();
+        content = openQueueContent(String(row._id),secretRow?.recruitmentContentCipher);
+      }
+    }
     const attachments = await loadAttachments(row.attachments);
     const result = await sendCompanyMail({
       database: row.database,
+      sensitive: !!row.metadata?.containsPassword,
       to: row.to,
       cc: row.cc,
       bcc: row.bcc,
       subject: row.subject,
-      text: row.text,
-      html: row.html,
+      text: content.text,
+      html: content.html,
       attachments,
     });
 
@@ -121,13 +139,14 @@ export const processMailQueueItem = async (queueId) => {
     row.provider = result.provider || "";
     row.providerMessageId = result.providerMessageId || "";
     await row.save();
+    await MailQueue.updateOne({_id:row._id},{$unset:{recruitmentContentCipher:1}}).catch(()=>{});
     await cleanupAttachments(row.attachments);
     return row;
   } catch (error) {
     const message = String(
       error?.response?.data?.error?.message || error?.message || "Unable to send email",
     ).slice(0, 1000);
-    row.lastError = message;
+    row.lastError = row.metadata?.containsPassword ? "Invitation delivery failed. Check company mailbox configuration." : message;
     if (row.attemptCount >= row.maxAttempts) {
       row.status = "failed";
     } else {
@@ -150,6 +169,7 @@ export const enqueueAndTryMail = async (payload) => {
 export const retryMailNow = async (queueId, database) => {
   const row = await MailQueue.findOne({ _id: queueId, database });
   if (!row) throw new Error("Email queue item not found");
+  if (row.metadata?.styledInvitation && ["sent","cancelled","sending"].includes(row.status)) throw new Error("This invitation cannot be retried. Create a new send request if needed.");
   row.status = "queued";
   row.nextAttemptAt = new Date();
   row.lastError = "";

@@ -1,20 +1,10 @@
 import { invoiceQueueFilter } from "./orderInvoiceVisibility.js";
+import { aggregateSalesStock } from "./pendingStockService.js";
 import { CompanyProfile, GenericRecord, Product } from "../models/index.js";
 import { financialModels } from "./accountingService.js";
 import { normalizeFinancialYear } from "../utils/financialYear.js";
 
 const INVALID_INVOICE_STATUSES = ["DELETED", "CANCELLED", "VOID", "DRAFT", "PERFORMA", "CONVERTING", "CONVERTED"];
-const INVALID_ORDER_STATUSES = ["DRAFT", "CANCELLED", "REJECTED", "DELETED", "VOID"];
-const COMPLETED_ORDER_WORKFLOWS = [
-  "INVOICED",
-  "DELIVERED",
-  "HANDED_TO_TRANSPORTER",
-  "CLOSED",
-  "CANCELLED",
-  "REJECTED",
-  "RETURNED_TO_WAREHOUSE",
-];
-
 const N = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
 const R = (value) => Math.round((N(value) + Number.EPSILON) * 100) / 100;
 const T = (value) => String(value ?? "").trim();
@@ -153,30 +143,6 @@ async function aggregatePurchase(models, tenantKey, financialYear, productIds) {
   ]).allowDiskUse(true);
 }
 
-async function aggregateSales(models, tenantKey, financialYear, productIds) {
-  if (!productIds.length) return [];
-  return models.SalesInvoice.aggregate([
-    { $match: { tenantKey, financialYear, invoiceType: { $ne: "PERFORMA" }, status: { $nin: INVALID_INVOICE_STATUSES }, $and: [invoiceQueueFilter("FINAL")] } },
-    { $unwind: "$items" },
-    { $addFields: {
-      _pid: { $toString: "$items.productId" },
-      _qty: { $ifNull: ["$items.qty", 0] },
-      _rate: { $ifNull: ["$items.effectiveRate", { $ifNull: ["$items.rate", 0] }] },
-      _value: { $ifNull: ["$items.taxable", { $multiply: [{ $ifNull: ["$items.qty", 0] }, { $ifNull: ["$items.effectiveRate", { $ifNull: ["$items.rate", 0] }] }] }] },
-    } },
-    { $match: { _pid: { $in: productIds } } },
-    { $sort: { date: 1, createdAt: 1, _id: 1 } },
-    { $group: {
-      _id: "$_pid",
-      qty: { $sum: "$_qty" },
-      value: { $sum: "$_value" },
-      lastQty: { $last: "$_qty" },
-      lastRate: { $last: "$_rate" },
-      lastDate: { $last: "$date" },
-    } },
-  ]).allowDiskUse(true);
-}
-
 async function aggregateChallans(models, tenantKey, financialYear, productIds) {
   if (!productIds.length) return [];
   return models.Challan.aggregate([
@@ -187,30 +153,19 @@ async function aggregateChallans(models, tenantKey, financialYear, productIds) {
   ]).allowDiskUse(true);
 }
 
-async function aggregatePending(models, tenantKey, financialYear, productIds) {
-  if (!productIds.length) return [];
-  return models.SalesInvoice.aggregate([
-    { $match: { tenantKey, financialYear, invoiceType: { $ne: "PERFORMA" }, status: { $nin: INVALID_INVOICE_STATUSES }, $and: [invoiceQueueFilter("ORDER")] } },
-    { $unwind: "$items" },
-    { $addFields: { _pid: { $toString: "$items.productId" }, _qty: { $ifNull: ["$items.qty", 0] }, _value: { $ifNull: ["$items.taxable", { $multiply: [{ $ifNull: ["$items.qty", 0] }, { $ifNull: ["$items.effectiveRate", { $ifNull: ["$items.rate", 0] }] }] }] } } },
-    { $match: { _pid: { $in: productIds } } },
-    { $group: { _id: "$_pid", qty: { $sum: "$_qty" }, value: { $sum: "$_value" } } },
-  ]).allowDiskUse(true);
-}
-
-async function readFyMovement({ tenantKey, financialYear, productIds, includePurchase = true, includeSales = true, includePending = true }) {
-  const models = financialModels(tenantKey, financialYear);
-  const [purchases, sales, pending, challans] = await Promise.all([
+async function readFyMovement({ tenantKey, financialYear, productIds, includePurchase = true, includeSales = true, includePending = true, includePendingDetails = false, getModels = financialModels }) {
+  const models = getModels(tenantKey, financialYear);
+  const [purchases, stock, challans] = await Promise.all([
     includePurchase ? aggregatePurchase(models, tenantKey, financialYear, productIds) : Promise.resolve([]),
-    includeSales ? aggregateSales(models, tenantKey, financialYear, productIds) : Promise.resolve([]),
-    includePending ? aggregatePending(models, tenantKey, financialYear, productIds) : Promise.resolve([]),
+    includeSales || includePending ? aggregateSalesStock(models, tenantKey, financialYear, productIds, {includePendingDetails}) : Promise.resolve({pending:[],outward:[]}),
     includeSales ? aggregateChallans(models, tenantKey, financialYear, productIds) : Promise.resolve([]),
   ]);
   const movement = new Map();
   mergeMovement(movement, purchases, "PURCHASE");
-  mergeMovement(movement, sales, "SALE");
+  if (includeSales) mergeMovement(movement, stock.outward, "SALE");
   mergeMovement(movement, challans, "CHALLAN");
-  mergeMovement(movement, pending, "PENDING");
+  if (includePending) mergeMovement(movement, stock.pending, "PENDING");
+  movement.pendingDetails = includePending ? (stock.pendingDetails || []) : [];
   return movement;
 }
 
@@ -230,7 +185,7 @@ function latestPriorSale(productId, fyMovements, selectedFy) {
 function firstTransactionFy(productId, orderedFys, fyMovements) {
   for (const fy of orderedFys) {
     const move = movementFor(fyMovements.get(fy) || new Map(), productId);
-    if (N(move.inwardQty) || N(move.outwardQty) || move.lastPurchaseDate || move.lastSaleDate) return fy;
+    if (N(move.inwardQty) || N(move.outwardQty) || N(move.pendingQty) || move.lastPurchaseDate || move.lastSaleDate) return fy;
   }
   return "";
 }
@@ -259,7 +214,7 @@ function openingForSelectedFy({ product, selectedFy, orderedFys, fyMovements }) 
     const costQty = N(qty) + N(move.inwardQty);
     const costValue = N(qty) * N(rate) + (N(move.inwardValue) || N(move.inwardQty) * inwardRate);
     const closingRate = weightedRate(costValue, costQty, inwardRate || rate);
-    const closingQty = R(N(qty) + N(move.inwardQty) - N(move.pendingQty) - N(move.outwardQty));
+    const closingQty = R(N(qty) + N(move.inwardQty) - N(move.outwardQty));
     qty = closingQty;
     rate = closingRate;
   }
@@ -294,14 +249,15 @@ export async function buildStockAnalysisReport({
   warehouseId = "",
   productId = "",
   productIds: requestedProductIds,
-}) {
+  includePendingDetails = false,
+}, { ProfileModel = CompanyProfile, ProductModel = Product, WarehouseModel = GenericRecord, getModels = financialModels } = {}) {
   const requestedIds = requestedProductIds ? new Set(requestedProductIds.map(String)) : null;
   const selectedFy = normalizeFinancialYear(financialYear);
   const type = U(reportType || "ALL_IN_ONE");
   const [profile, products, warehouses] = await Promise.all([
-    CompanyProfile.findOne({ tenantKey }).select("financialYear financialYears").lean(),
-    Product.find({ tenantKey, status: { $ne: "DELETED" } }).sort({ name: 1 }).lean(),
-    GenericRecord.find({ tenantKey, app: "dms", resource: "warehouses", status: { $ne: "DELETED" } })
+    ProfileModel.findOne({ tenantKey }).select("financialYear financialYears").lean(),
+    ProductModel.find({ tenantKey, status: { $ne: "DELETED" } }).sort({ name: 1 }).lean(),
+    WarehouseModel.find({ tenantKey, app: "dms", resource: "warehouses", status: { $ne: "DELETED" } })
       .select("_id title reference status")
       .sort({ title: 1 })
       .lean(),
@@ -335,7 +291,7 @@ export async function buildStockAnalysisReport({
   const selectedStart = fyStart(selectedFy);
   const priorAndSelected = configured.filter((fy) => fyStart(fy) <= selectedStart);
   const needsOpening = ["OPENING", "CLOSING", "ALL_IN_ONE"].includes(type);
-  // Opening-year ownership is determined from the product's FIRST sale/purchase,
+  // Opening-year ownership is determined from the product's FIRST stock movement (including pending orders),
   // so opening-based reports also inspect configured later FYs.  Pending is only
   // needed through the selected FY because later orders cannot affect this report.
   const yearsToRead = needsOpening ? configured : [selectedFy];
@@ -349,6 +305,8 @@ export async function buildStockAnalysisReport({
       includePurchase: type !== "OUTWARD" || needsOpening,
       includeSales: type !== "INWARD" || needsOpening,
       includePending: needsOpening && fyStart(fy) <= selectedStart,
+      includePendingDetails: includePendingDetails && needsOpening && fyStart(fy) <= selectedStart,
+      getModels,
     });
     fyMovements.set(fy, movement);
   }));
@@ -370,9 +328,13 @@ export async function buildStockAnalysisReport({
     const inwardRate = weightedRate(move.inwardValue, inwardQty, product.averagePurchasePrice || product.openingRate);
     const inwardTotal = R(move.inwardValue || inwardQty * inwardRate);
 
-    const pendingQty = R(move.pendingQty);
-    const pendingRate = weightedRate(move.pendingValue, pendingQty, product.salePrice);
-    const pendingTotal = R(move.pendingValue || pendingQty * pendingRate);
+    // Active earlier-FY orders remain pending, not a physical outward movement.
+    // Carry them into the current Pending column instead of hiding them in opening.
+    const pendingMovements = priorAndSelected.map(fy => movementFor(fyMovements.get(fy) || new Map(), pid));
+    const pendingQty = R(pendingMovements.reduce((sum, m) => sum + N(m.pendingQty), 0));
+    const pendingValue = R(pendingMovements.reduce((sum, m) => sum + N(m.pendingValue), 0));
+    const pendingRate = weightedRate(pendingValue, pendingQty, product.salePrice);
+    const pendingTotal = R(pendingValue || pendingQty * pendingRate);
 
     const outwardQty = R(move.outwardQty);
     const outwardRate = weightedRate(move.outwardValue, outwardQty, product.salePrice);
@@ -439,6 +401,7 @@ export async function buildStockAnalysisReport({
     financialYear: selectedFy,
     rows,
     totals: totalRows(rows),
+    ...(includePendingDetails ? {pendingOrderDetails: priorAndSelected.flatMap(fy => fyMovements.get(fy)?.pendingDetails || [])} : {}),
     meta: {
       categories,
       subCategories,
@@ -452,6 +415,7 @@ export async function buildStockAnalysisReport({
         warehouseId: id(p.warehouseId),
       })),
       financialYears: configured,
+      pendingStockSource: "ORDER_CHANNEL_PARITY_V5",
     },
     formula: "CLOSING = OPENING + INWARD - PENDING - OUTWARD (SALES + POSTED STOCK CHALLANS)",
   };

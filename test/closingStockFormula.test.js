@@ -64,7 +64,7 @@ test('old-DMS style row contains all required stock sections', async () => {
   assert.equal(row.warehouse, 'MAIN WAREHOUSE');
 });
 
-test('placed order remains Stock In Order until it is invoiced', async () => {
+test('placed order enters Stock In Order immediately', async () => {
   const result = await run();
   const row = result.rows[0];
   assert.equal(row.inwardQty, 20);
@@ -77,20 +77,20 @@ test('placed order remains Stock In Order until it is invoiced', async () => {
   assert.equal(row.closingQty, 110);
 });
 
-test('creating a sales invoice moves order quantity from Stock In Order to Outward immediately', async () => {
+test('creating an undelivered order invoice keeps quantity in Stock In Order', async () => {
   const result = await run({ sales: [{
     sourceOrderId: 'O1', date: new Date('2026-10-05T00:00:00.000Z'), status: 'POSTED', workflowStatus: 'READY_FOR_DISPATCH',
     items: [{ productId: 'P1', qty: 10, effectiveRate: 15, taxable: 150 }],
   }] });
   const row = result.rows[0];
-  assert.equal(row.stockInOrderQty, 0);
-  assert.equal(row.outwardQty, 10);
-  assert.equal(row.outwardTotal, 150);
+  assert.equal(row.stockInOrderQty, 10);
+  assert.equal(row.outwardQty, 0);
+  assert.equal(row.outwardTotal, 0);
   assert.equal(row.closingQty, 110);
 });
 
-test('delivery status does not change Outward because the sale was already counted at invoice creation', async () => {
-  const result = await run({ sales: [{
+test('confirmed order delivery moves quantity from Stock In Order into Outward', async () => {
+  const result = await run({ orders: [{...baseOrder, status:'CONVERTED',workflowStatus:'DELIVERED'}], sales: [{
     sourceOrderId: 'O1', date: new Date('2026-10-05T00:00:00.000Z'), status: 'POSTED', workflowStatus: 'DELIVERED',
     delivery: { deliveredAt: new Date('2026-10-10T00:00:00.000Z') },
     items: [{ productId: 'P1', qty: 10, effectiveRate: 15, taxable: 150 }],
@@ -103,17 +103,17 @@ test('delivery status does not change Outward because the sale was already count
   assert.equal(row.closingQty, 110);
 });
 
-test('partial invoicing splits quantity between Stock In Order and Outward', async () => {
+test('invoice delivery alone does not change the pending order until order delivery is confirmed', async () => {
   const result = await run({ sales: [{
     sourceOrderId: 'O1', date: new Date('2026-10-05T00:00:00.000Z'), status: 'POSTED', workflowStatus: 'DELIVERED',
     delivery: { deliveredAt: new Date('2026-10-10T00:00:00.000Z') },
     items: [{ productId: 'P1', qty: 4, effectiveRate: 15, taxable: 60 }],
   }] });
   const row = result.rows[0];
-  assert.equal(row.stockInOrderQty, 6);
-  assert.equal(row.stockInOrderTotal, 90);
-  assert.equal(row.outwardQty, 4);
-  assert.equal(row.outwardTotal, 60);
+  assert.equal(row.stockInOrderQty, 10);
+  assert.equal(row.stockInOrderTotal, 150);
+  assert.equal(row.outwardQty, 0);
+  assert.equal(row.outwardTotal, 0);
   assert.equal(row.closingQty, 110);
 });
 

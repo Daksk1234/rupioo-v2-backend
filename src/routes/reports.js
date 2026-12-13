@@ -1249,6 +1249,7 @@ router.get("/stock-alerts", async (req, res) => {
 
 
 router.get("/stock-analysis", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
   try {
     const tenantKey = req.auth.tenantKey;
     const financialYear = await resolveFinancialYear({ tenantKey, requested: req.query.financialYear });
@@ -1260,6 +1261,8 @@ router.get("/stock-analysis", async (req, res) => {
       subCategory: String(req.query.subCategory || ""),
       warehouseId: String(req.query.warehouseId || ""),
       productId: String(req.query.productId || ""),
+      // Source-level details are only returned on demand for one selected product.
+      includePendingDetails: String(req.query.includePendingDetails || "") === "1" && Boolean(String(req.query.productId || "").trim()),
     });
     return ok(res, data, "Stock report generated");
   } catch (error) {

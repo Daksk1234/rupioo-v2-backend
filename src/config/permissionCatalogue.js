@@ -18,6 +18,7 @@ export const PERMISSION_ACTIONS = [
 ];
 
 export const permissionCatalogue = [
+  {app:"dms",category:"HR",screens:[{key:"dms.hr.recruitment",label:"Recruitment",source:"V2_REQUIRED_EXTRA",sourcePath:"HR > Recruitment"}]},
   {
     "app": "dms",
     "category": "Dashboard",

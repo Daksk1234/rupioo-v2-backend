@@ -1,3 +1,4 @@
+import {startRecruitmentMailWorker} from './services/recruitmentMailWorker.js';
 import {createDiscountPaymentRouter} from "./routes/discountPayments.js";
 import express from "express";
 import cors from "cors";
@@ -34,6 +35,7 @@ import referenceRoutes from "./routes/reference.js";
 import accessRoutes from "./routes/access.js";
 import employeeRoutes from "./routes/employees.js";
 import recruitmentRoutes from "./routes/recruitment.js";
+import {publicRecruitmentRouter,hiringRouter} from "./routes/recruitmentPortal.js";
 import operationsRoutes from "./routes/operations.js";
 import companyRoutes from "./routes/company.js";
 import catalogRoutes from "./routes/catalog.js";
@@ -124,6 +126,7 @@ app.use("/api/storage", storageRoutes);
 // Mount before the company-user permission middleware so customer tokens are not
 // interpreted as DMS employee sessions.
 app.use("/api/customer-app", customerAppRoutes);
+app.use("/api/recruitment-portal", publicRecruitmentRouter);
 
 // IMPORTANT: Order Flow is mounted BEFORE the generic /api permission middleware
 // and BEFORE the broad /api/sales-app router. This guarantees that requests like
@@ -185,6 +188,7 @@ app.use("/api/catalog", catalogRoutes);
 app.use("/api/groups", groupRoutes);
 app.use("/api/employees", employeeRoutes);
 app.use("/api/recruitment", recruitmentRoutes);
+app.use("/api/hiring", hiringRouter);
 app.use("/api/operations", operationsRoutes);
 app.use("/api/customers", customerRoutes);
 app.use("/api/products", productRoutes);
@@ -212,6 +216,7 @@ app.use("/api/modules", genericRoutes);
 // preserves buyer-edited quantities while refreshing AI-owned recommendations.
 startPurchaseAiAutomation();
 startWarehouseClosingScheduler();
+startRecruitmentMailWorker();
 
 // Protect existing image references as well as new uploads, without requiring
 // the owner to revisit Profile before a local upload volume is replaced.

@@ -14,8 +14,9 @@ export async function legacyTargetReport({tenantKey,financialYear,mode,period,pe
     lines=(company?.monthly||[]).filter(row=>months.includes(row.month)).flatMap(row=>(row.productTargets||[]).map(product=>({productId:product.productId,productName:product.productName,qty:product.primaryQty,amount:product.targetAmount})));
     if(period==='YEARLY'&&!planId&&!company?.monthly?.length)lines=(company?.productTargets||[]).map(product=>({productId:product.productId,productName:product.productName,qty:product.primaryQty,amount:product.targetAmount}));
   }else if(await financialCollectionExists(tenantKey,financialYear,'salesinvoices')){
-    const {SalesInvoice}=financialModels(tenantKey,financialYear),start=new Date(`${months[0]}-01T00:00:00Z`),end=new Date(`${months.at(-1)}-01T00:00:00Z`);end.setUTCMonth(end.getUTCMonth()+1);
-    lines=await SalesInvoice.aggregate([{$match:{tenantKey,financialYear,status:'POSTED',invoiceType:{$ne:'PERFORMA'},date:{$gte:start,$lt:end}}},{$unwind:'$items'},{$group:{_id:'$items.productId',productName:{$first:'$items.nameSnapshot'},qty:{$sum:'$items.qty'},amount:{$sum:'$items.taxable'},rateSum:{$sum:{$ifNull:['$items.rate',{$ifNull:['$items.basicRate',0]}]}},rateCount:{$sum:1}}},{$project:{_id:0,productId:'$_id',productName:1,qty:1,amount:1,rateSum:1,rateCount:1}}]);
+    const {SalesInvoice}=financialModels(tenantKey,financialYear);
+    const ranges=months.map(month=>{const start=new Date(`${month}-01T00:00:00Z`),end=new Date(start);end.setUTCMonth(end.getUTCMonth()+1);return {date:{$gte:start,$lt:end}};});
+    lines=await SalesInvoice.aggregate([{$match:{tenantKey,financialYear,status:'POSTED',invoiceType:{$ne:'PERFORMA'},$or:ranges}},{$unwind:'$items'},{$group:{_id:'$items.productId',productName:{$first:'$items.nameSnapshot'},qty:{$sum:'$items.qty'},amount:{$sum:'$items.taxable'},rateSum:{$sum:{$ifNull:['$items.rate',{$ifNull:['$items.basicRate',0]}]}},rateCount:{$sum:1}}},{$project:{_id:0,productId:'$_id',productName:1,qty:1,amount:1,rateSum:1,rateCount:1}}]);
   }
   const ids=[...new Set(lines.map(row=>String(row.productId||'')).filter(id=>/^[a-f0-9]{24}$/i.test(id)))];
   const products=ids.length?await Product.find({tenantKey,_id:{$in:ids}}).select(`name category subCategory${admin?' averagePurchasePrice lastPurchasePrice landedCost':''}`).lean():[];
